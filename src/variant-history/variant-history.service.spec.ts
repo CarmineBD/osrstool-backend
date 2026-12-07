@@ -27,6 +27,7 @@ const createDeleteQueryBuilder = (execute = jest.fn().mockResolvedValue({ affect
   delete: jest.fn().mockReturnThis(),
   from: jest.fn().mockReturnThis(),
   where: jest.fn().mockReturnThis(),
+  andWhere: jest.fn().mockReturnThis(),
   execute,
 });
 
@@ -246,7 +247,7 @@ describe('VariantHistoryService', () => {
 
     expect(dailyHistoryRepo.query).toHaveBeenCalledWith(
       expect.stringContaining("SELECT MIN(bucket_date::timestamp AT TIME ZONE 'UTC') AS min"),
-      ['variant-1'],
+      ['variant-1', 'osrs'],
     );
     expect(historyRepo.createQueryBuilder).not.toHaveBeenCalled();
     expect(history15mRepo.query).not.toHaveBeenCalledWith(
@@ -300,13 +301,50 @@ describe('VariantHistoryService', () => {
       }),
     ]);
     expect(history15mRepo.query).toHaveBeenCalledWith(
-      expect.stringContaining('ON CONFLICT (variant_id, bucket_start) DO UPDATE SET'),
-      ['variant-1', expect.any(Date), 100, 200],
+      expect.stringContaining('ON CONFLICT (market_mode, variant_id, bucket_start) DO UPDATE SET'),
+      ['variant-1', 'osrs', expect.any(Date), 100, 200],
     );
     expect(dailyHistoryRepo.query).toHaveBeenCalledWith(
-      expect.stringContaining('ON CONFLICT (variant_id, bucket_date) DO UPDATE SET'),
-      ['variant-1', expect.any(Date), 100, 200],
+      expect.stringContaining('ON CONFLICT (market_mode, variant_id, bucket_date) DO UPDATE SET'),
+      ['variant-1', 'osrs', expect.any(Date), 100, 200],
     );
+  });
+
+  it('captures the dedicated dynamic 100% success-chance profit when it is available', async () => {
+    const { service, historyRepo, history15mRepo, dailyHistoryRepo } = createService();
+    redisCall.mockImplementation((command: string) => {
+      if (command === 'SET') return Promise.resolve('OK');
+      if (command === 'EVAL') return Promise.resolve(1);
+      if (command === 'HGETALL') {
+        return Promise.resolve([
+          'method-1',
+          JSON.stringify({
+            'variant-1': { low: 100, high: 200, historyLow: 150, historyHigh: 250 },
+          }),
+        ]);
+      }
+      return Promise.resolve(null);
+    });
+
+    await service.capture();
+
+    expect(historyRepo.save).toHaveBeenCalledWith([
+      expect.objectContaining({ lowProfit: 150, highProfit: 250 }),
+    ]);
+    expect(history15mRepo.query).toHaveBeenCalledWith(expect.any(String), [
+      'variant-1',
+      'osrs',
+      expect.any(Date),
+      150,
+      250,
+    ]);
+    expect(dailyHistoryRepo.query).toHaveBeenCalledWith(expect.any(String), [
+      'variant-1',
+      'osrs',
+      expect.any(Date),
+      150,
+      250,
+    ]);
   });
 
   it('skips capture when another instance holds the lock', async () => {

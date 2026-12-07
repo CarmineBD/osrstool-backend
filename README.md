@@ -55,6 +55,7 @@ Available variables:
 - `RATE_LIMIT_TTL_SECONDS`: Rate limit window in seconds (default `60`).
 - `RATE_LIMIT_LIMIT`: Max requests per window (default `60`).
 - `SCHEDULED_JOBS_ENABLED`: Set to `false` to disable startup jobs and cron jobs in this instance while keeping the API available (default `true`). For the shared-remote local safety case, prefer `.env.local.example`.
+- `METHOD_PROFIT_REFRESHER_ENABLED`: Optional override for the method-profit refresher. Set it to `true` on a dedicated worker when `SCHEDULED_JOBS_ENABLED=false` there; otherwise it inherits `SCHEDULED_JOBS_ENABLED`.
 - `PRICE_CHANGE_WINDOW_SECONDS`: Price-change window in seconds for incremental refresh in `items:prices` (default `120`).
 - `ITEM_VOLUMES_INIT_ENABLED`: Set to `false` to skip item-volumes init backfill on startup (default `true`).
 - `VARIANT_HISTORY_PRUNE_ENABLED`: Enables hourly pruning of raw and 15m history according to the retention variables.
@@ -85,6 +86,7 @@ Recommended local defaults:
 ```env
 NODE_ENV=development
 SCHEDULED_JOBS_ENABLED=false
+METHOD_PROFIT_REFRESHER_ENABLED=false
 ITEM_VOLUMES_INIT_ENABLED=false
 VARIANT_HISTORY_PRUNE_ENABLED=false
 CORS_ORIGINS=http://localhost:5173
@@ -200,6 +202,18 @@ For versioned Terms of Service acceptances, execute this SQL file once per envir
 ```txt
 sql/2026-08-17-add-user-terms-acceptances.sql
 ```
+
+## Manual SQL setup for dual OSRS markets
+
+Before deploying the standard OSRS and Hardcore market backend changes, execute this versioned
+SQL file once in each database, first in TST and then in PRO after validation:
+
+```txt
+sql/2026-11-15-add-market-modes.sql
+```
+
+Existing data is retained as the `osrs` market. The migration adds isolated market keys for
+Hardcore price history and item-volume buckets.
 
 ## Manual SQL setup for `presence_history`
 

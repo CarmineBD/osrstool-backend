@@ -12,15 +12,26 @@ import {
 import { createHash } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository, In, LessThanOrEqual, Not } from 'typeorm';
+import { EntityManager, Repository, In, LessThanOrEqual, Not } from 'typeorm';
 import { Method } from './entities/method.entity';
 import { MethodVariant } from './entities/variant.entity';
 import { VariantIoItem } from './entities/io-item.entity';
+import { VariantAction } from './entities/variant-action.entity';
+import { VariantActionInput } from './entities/variant-action-input.entity';
+import { VariantActionOutput } from './entities/variant-action-output.entity';
+import { VariantActionSkillXp } from './entities/variant-action-skill-xp.entity';
+import { VariantCycle } from './entities/variant-cycle.entity';
+import { VariantCycleStep } from './entities/variant-cycle-step.entity';
+import { Modifier } from './entities/modifier.entity';
+import { ModifierEffect } from './entities/modifier-effect.entity';
 import { VariantHistory } from './entities/variant-history.entity';
 import { CreateMethodDto } from './dto/create-method.dto';
 import { UpdateMethodDto } from './dto/update-method.dto';
 import { UpdateMethodBasicDto } from './dto/update-method-basic.dto';
 import { UpdateVariantDto } from './dto/update-variant.dto';
+import { CreateVariantDto } from './dto/create-variant.dto';
+import { ModifierDto } from './dto/modifier.dto';
+import { VariantModifierSelectionDto } from './dto/modifier-context.dto';
 import { MethodDto } from './dto/method.dto';
 import IORedis, { Redis } from 'ioredis';
 import { VariantSnapshotService } from '../variant-snapshots/variant-snapshot.service';
@@ -37,6 +48,9 @@ import { calculateMarketImpact, type MarketImpactResult } from './market-impact-
 import { Item } from '../items/entities/item.entity';
 import { IconResolverService, type IconReference } from '../icons/icon-resolver.service';
 import { IconSource } from '../icons/icon-source.enum';
+import { CalculationMode } from './calculation-mode.enum';
+import { ActionCondition } from './action-condition.enum';
+import { METHODS_PROFITS_HASH_KEY } from './profit-cache.constants';
 import { RedisService } from '../redis/redis.service';
 import { METHOD_CATEGORY_VALUES } from './dto/method-category.constants';
 import { SKILL_KEY_VALUES } from './dto/skill.constants';
@@ -56,6 +70,8 @@ import {
   VARIANT_TAG_DEFINITIONS,
   VARIANT_TAG_QUERY_VALUES,
 } from './variant-tags';
+import { getMarketMode, marketCacheKey } from '../market/market-mode';
+import { MODIFIER_TARGET_PROPERTIES, type ModifierTargetType } from './modifier.constants';
 
 // Definimos tipos para mayor seguridad
 interface Profit {
@@ -90,6 +106,36 @@ interface VariantItemPayload {
   id: number;
 }
 
+type VariantConfigurationDto = CreateVariantDto | UpdateVariantDto;
+
+const DYNAMIC_VARIANT_RELATIONS = [
+  'variants',
+  'variants.ioItems',
+  'variants.dynamicAction',
+  'variants.dynamicAction.inputs',
+  'variants.dynamicAction.outputs',
+  'variants.dynamicAction.skillXp',
+  'variants.dynamicAction.skillXp.skill',
+  'variants.dynamicCycle',
+  'variants.dynamicCycle.steps',
+  'variants.modifiers',
+  'variants.modifiers.skill',
+  'variants.modifiers.effects',
+];
+
+// Dynamic action inputs, outputs, XP and cycle steps are sibling collections.
+// They must be loaded with separate queries: joining all of them together
+// produces a Cartesian product (inputs × outputs × XP × steps).
+const DYNAMIC_VARIANT_LOAD_OPTIONS = {
+  relations: DYNAMIC_VARIANT_RELATIONS,
+  relationLoadStrategy: 'query' as const,
+};
+
+const DYNAMIC_VARIANT_DETAIL_LOAD_OPTIONS = {
+  relations: [...DYNAMIC_VARIANT_RELATIONS, 'createdByUser'],
+  relationLoadStrategy: 'query' as const,
+};
+
 interface ListFilters {
   name?: string;
   category?: string;
@@ -122,6 +168,7 @@ type TrendingProfitWindow = '15m' | '1h' | '24h' | '7d' | '30d';
 type TrendingProfitMode = 'reliable' | 'instant' | 'slow';
 
 interface ListQuery {
+  market?: string;
   page?: string;
   perPage?: string;
   player?: UserInfo;
@@ -294,11 +341,13 @@ interface SkillSummaryBySkill {
   bestProfit: SkillSummaryMethod | null;
   bestAfk: SkillSummaryMethod | null;
   bestXp: SkillSummaryMethod | null;
+  officialVariantCount: number;
 }
 
 type RoadmapStrategy = 'fastest' | 'profitable' | 'most_afk';
 
 interface RoadmapQuery {
+  market?: string;
   player?: UserInfo;
   skill?: string;
   strategy?: string;
@@ -427,7 +476,7 @@ export class MethodsService implements OnModuleDestroy {
   private readonly logger = new Logger(MethodsService.name);
   private readonly redis: Redis;
   private readonly ownsRedisClient: boolean;
-  private readonly methodsProfitsHashKey = 'methods:profits';
+  private readonly methodsProfitsHashKey = METHODS_PROFITS_HASH_KEY;
   private readonly itemPricesHashKey = 'items:prices';
   private readonly itemVolumes24hHashKey = 'items:vol24h';
   private readonly methodsListCachePrefix = 'methods:list:v1';
@@ -460,6 +509,12 @@ export class MethodsService implements OnModuleDestroy {
     @Optional() redisService?: RedisService,
     @Optional() private readonly authService?: AuthService,
     @Optional() private readonly iconResolver?: IconResolverService,
+    @Optional()
+    @InjectRepository(VariantAction)
+    private readonly dynamicActionRepo?: Repository<VariantAction>,
+    @Optional()
+    @InjectRepository(VariantCycle)
+    private readonly dynamicCycleRepo?: Repository<VariantCycle>,
   ) {
     const sharedRedis = redisService?.getClient();
     this.redis = sharedRedis ?? new IORedis((this.config.get<string>('REDIS_URL') as string) ?? '');
@@ -538,7 +593,7 @@ export class MethodsService implements OnModuleDestroy {
   private makeCacheKey(prefix: string, value: unknown): string {
     const serialized = JSON.stringify(value);
     const digest = createHash('sha256').update(serialized).digest('hex');
-    return `${prefix}:${digest}`;
+    return `${marketCacheKey(prefix)}:${digest}`;
   }
 
   private async getCachedJson<T>(key: string): Promise<T | null> {
@@ -1415,6 +1470,7 @@ export class MethodsService implements OnModuleDestroy {
       authenticatedUserId ?? undefined,
       enabled,
     );
+    const officialVariantCountsBySkill = await this.findOfficialEnabledVariantCountsBySkill();
 
     const candidatesBySkill = new Map<string, SkillSummaryCandidate[]>();
     for (const method of methods) {
@@ -1467,6 +1523,7 @@ export class MethodsService implements OnModuleDestroy {
         bestXp: bestXpCandidate
           ? this.toSingleVariantSkillMethod(bestXpCandidate.method, bestXpCandidate.variant)
           : null,
+        officialVariantCount: officialVariantCountsBySkill.get(skill) ?? 0,
       };
     }
 
@@ -1519,14 +1576,12 @@ export class MethodsService implements OnModuleDestroy {
         `target_level must be greater than or equal to the player's current ${skill} level (${skillProgress.level})`,
       );
     }
-    const roadmapCandidates = await this.findRoadmapCandidates(
-      skill,
-      enabled,
-      ignoredTags,
-      showOnlyFreeToPlay,
-    );
+    const goalReached = skillProgress.experience >= this.getExperienceForLevel(targetLevel);
+    const roadmapCandidates = goalReached
+      ? []
+      : await this.findRoadmapCandidates(skill, enabled, ignoredTags, showOnlyFreeToPlay);
 
-    if (roadmapCandidates.length === 0) {
+    if (!goalReached && roadmapCandidates.length === 0) {
       throw new NotFoundException(
         `No roadmap variants are available for skill ${skill} with the selected filters`,
       );
@@ -1565,6 +1620,32 @@ export class MethodsService implements OnModuleDestroy {
     if (typeof skillName !== 'string') return '';
     const normalized = skillName.trim().toLowerCase();
     return normalized.length > 0 ? normalized : '';
+  }
+
+  private async findOfficialEnabledVariantCountsBySkill(): Promise<Map<string, number>> {
+    const methods = await this.methodRepo.find({
+      where: { enabled: true, isOfficial: true },
+      ...DYNAMIC_VARIANT_LOAD_OPTIONS,
+    });
+    const countsBySkill = new Map<string, number>();
+
+    for (const method of methods) {
+      for (const variant of this.toDto(method).variants) {
+        const xpEntries = Array.isArray(variant.xpHour) ? variant.xpHour : [];
+        for (const entry of xpEntries) {
+          const skillKey = this.toSkillSummaryKey(entry.skill);
+          const experience = Number(entry.experience);
+
+          if (!skillKey || !Number.isFinite(experience) || experience <= 0) {
+            continue;
+          }
+
+          countsBySkill.set(skillKey, (countsBySkill.get(skillKey) ?? 0) + 1);
+        }
+      }
+    }
+
+    return countsBySkill;
   }
 
   private pickBestSkillCandidate(
@@ -1617,7 +1698,7 @@ export class MethodsService implements OnModuleDestroy {
   ): Promise<SkillSummaryMethod[]> {
     const allEntities = await this.methodRepo.find({
       where: { enabled },
-      relations: ['variants', 'variants.ioItems'],
+      ...DYNAMIC_VARIANT_LOAD_OPTIONS,
     });
 
     const variantCounts = allEntities.reduce<Record<string, number>>((acc, method) => {
@@ -1697,7 +1778,7 @@ export class MethodsService implements OnModuleDestroy {
   ): Promise<RoadmapCandidate[]> {
     const allEntities = await this.methodRepo.find({
       where: { enabled },
-      relations: ['variants', 'variants.ioItems'],
+      ...DYNAMIC_VARIANT_LOAD_OPTIONS,
     });
 
     const methodsToProcess = allEntities.map((method) => this.toDto(method));
@@ -1814,10 +1895,13 @@ export class MethodsService implements OnModuleDestroy {
   private accumulateRoadmapMaterialTotals(
     totals: Map<number, number>,
     items: RoadmapMaterialItem[],
-    actionsNeeded: number,
+    hours: number,
   ): void {
     for (const item of items) {
-      const nextQuantity = (totals.get(item.id) ?? 0) + actionsNeeded * item.quantity;
+      // Variant IO quantities represent the amount produced or consumed per hour.
+      // Do not multiply them by actionsPerHour: that would apply the hourly action
+      // rate twice and inflate totals by that rate.
+      const nextQuantity = (totals.get(item.id) ?? 0) + hours * item.quantity;
       totals.set(item.id, nextQuantity);
     }
   }
@@ -1921,6 +2005,9 @@ export class MethodsService implements OnModuleDestroy {
         currentExperience: skillProgress.experience,
         targetLevel,
         targetExperience,
+        experienceRemaining: 0,
+        goalReached: true,
+        message: `Target level ${targetLevel} has already been reached.`,
         totalHours: 0,
         averageAfkPercent: 0,
         totalProfit: { low: 0, high: 0 },
@@ -1979,23 +2066,8 @@ export class MethodsService implements OnModuleDestroy {
       const experienceNeeded = Math.max(0, experienceEnd - experienceStart);
       const hours = experienceNeeded / candidate.variant.xpPerHour;
       const afkPercent = this.getRoadmapAfkPercent(candidate.variant.afkiness);
-      const actionsPerHour = Number(candidate.variant.actionsPerHour);
-      const canComputeMaterials = Number.isFinite(actionsPerHour) && actionsPerHour > 0;
-
-      if (canComputeMaterials) {
-        const actionsNeeded = (experienceNeeded * actionsPerHour) / candidate.variant.xpPerHour;
-        this.accumulateRoadmapMaterialTotals(totalInputs, candidate.variant.inputs, actionsNeeded);
-        this.accumulateRoadmapMaterialTotals(
-          totalOutputs,
-          candidate.variant.outputs,
-          actionsNeeded,
-        );
-      } else {
-        const variantTitle = candidate.variant.label?.trim() || candidate.method.name;
-        warnings.push(
-          `Roadmap material totals are unavailable because actionsPerHour is missing for ${variantTitle} (levels ${level}-${levelEnd}).`,
-        );
-      }
+      this.accumulateRoadmapMaterialTotals(totalInputs, candidate.variant.inputs, hours);
+      this.accumulateRoadmapMaterialTotals(totalOutputs, candidate.variant.outputs, hours);
 
       ranges.push({
         levelStart: level,
@@ -2033,6 +2105,9 @@ export class MethodsService implements OnModuleDestroy {
       currentExperience: skillProgress.experience,
       targetLevel,
       targetExperience,
+      experienceRemaining: Math.max(0, targetExperience - skillProgress.experience),
+      goalReached: false,
+      message: null,
       totalHours,
       averageAfkPercent: totalHours > 0 ? weightedAfkSum / totalHours : 0,
       totalProfit,
@@ -2043,7 +2118,12 @@ export class MethodsService implements OnModuleDestroy {
     };
   }
 
-  async methodDetailsWithProfitResponse(id: string, player?: UserInfo, authorization?: string) {
+  async methodDetailsWithProfitResponse(
+    id: string,
+    player?: UserInfo,
+    authorization?: string,
+    modifierSelections?: VariantModifierSelectionDto[],
+  ) {
     const perfLogsEnabled = this.isMethodDetailsPerfLogEnabled();
     const scope = `methodDetails id=${id}`;
     const totalStartedAt = performance.now();
@@ -2067,6 +2147,7 @@ export class MethodsService implements OnModuleDestroy {
           id,
           userInfo ?? undefined,
           authenticatedUserId ?? undefined,
+          modifierSelections,
         ),
     );
 
@@ -2254,6 +2335,545 @@ export class MethodsService implements OnModuleDestroy {
     return normalized && normalized.length > 0 ? normalized : 'Untitled variant';
   }
 
+  private resolveCalculationMode(
+    dto: VariantConfigurationDto,
+    existingMode?: CalculationMode | null,
+  ): CalculationMode {
+    return dto.calculationMode ?? existingMode ?? CalculationMode.FIXED;
+  }
+
+  private assertUniqueDynamicValues(values: Array<number | string>, fieldName: string): void {
+    if (new Set(values).size !== values.length) {
+      throw new BadRequestException(`${fieldName} must not contain duplicate values`);
+    }
+  }
+
+  private validateDynamicActionConditions(
+    entries: Array<{ condition?: ActionCondition }>,
+    fieldName: string,
+  ): void {
+    const conditions = new Set(entries.map((entry) => entry.condition ?? ActionCondition.ALWAYS));
+    if (conditions.has(ActionCondition.ALWAYS) && conditions.size > 1) {
+      throw new BadRequestException(
+        `${fieldName} must not combine "always" with "success" or "failure" conditions`,
+      );
+    }
+  }
+
+  private validateVariantConfiguration(
+    dto: VariantConfigurationDto,
+    existingMode?: CalculationMode | null,
+  ): CalculationMode {
+    const calculationMode = this.resolveCalculationMode(dto, existingMode);
+
+    if (calculationMode === CalculationMode.FIXED) {
+      if (!Number.isInteger(dto.actionsPerHour) || dto.actionsPerHour == null) {
+        throw new BadRequestException('actionsPerHour must be an integer number');
+      }
+      if (!Array.isArray(dto.inputs)) {
+        throw new BadRequestException('inputs must be an array for fixed variants');
+      }
+      if (!Array.isArray(dto.outputs)) {
+        throw new BadRequestException('outputs must be an array for fixed variants');
+      }
+      if (
+        dto.dynamicAction !== undefined ||
+        dto.cycleSteps !== undefined ||
+        dto.modifiers !== undefined
+      ) {
+        throw new BadRequestException(
+          'dynamicAction and cycleSteps are only valid when calculationMode is dynamic',
+        );
+      }
+      return calculationMode;
+    }
+
+    if (
+      dto.actionsPerHour !== undefined ||
+      dto.xpHour !== undefined ||
+      dto.clickIntensity !== undefined
+    ) {
+      throw new BadRequestException(
+        'actionsPerHour, xpHour and clickIntensity are calculated and must not be provided for dynamic variants',
+      );
+    }
+    if (dto.afkiness !== undefined || dto.inputs !== undefined || dto.outputs !== undefined) {
+      throw new BadRequestException(
+        'afkiness, inputs and outputs are calculated and must not be provided for dynamic variants',
+      );
+    }
+    if (!dto.dynamicAction) {
+      throw new BadRequestException('dynamicAction is required for dynamic variants');
+    }
+    if (!Array.isArray(dto.cycleSteps) || dto.cycleSteps.length === 0) {
+      throw new BadRequestException('At least one cycle step is required for dynamic variants');
+    }
+
+    const { dynamicAction, cycleSteps } = dto;
+    if (!cycleSteps.some((step) => (step.actionsMade ?? 0) > 0)) {
+      throw new BadRequestException(
+        'Dynamic cycle must include at least one step that generates actions',
+      );
+    }
+    this.assertUniqueDynamicValues(
+      (dynamicAction.inputs ?? []).map(
+        (item) => `${item.id}:${item.condition ?? ActionCondition.ALWAYS}`,
+      ),
+      'dynamicAction.inputs item id and condition',
+    );
+    this.assertUniqueDynamicValues(
+      (dynamicAction.outputs ?? []).map(
+        (item) => `${item.id}:${item.condition ?? ActionCondition.ALWAYS}`,
+      ),
+      'dynamicAction.outputs item id and condition',
+    );
+    this.assertUniqueDynamicValues(
+      (dynamicAction.xpGained ?? []).map(
+        (entry) => `${entry.skillId}:${entry.condition ?? ActionCondition.ALWAYS}`,
+      ),
+      'dynamicAction.xpGained skillId and condition',
+    );
+    this.validateDynamicActionConditions(dynamicAction.inputs ?? [], 'dynamicAction.inputs');
+    this.validateDynamicActionConditions(dynamicAction.outputs ?? [], 'dynamicAction.outputs');
+    this.validateDynamicActionConditions(dynamicAction.xpGained ?? [], 'dynamicAction.xpGained');
+    this.assertUniqueDynamicValues(
+      cycleSteps.map((step) => step.stepOrderPosition),
+      'cycleSteps stepOrderPosition',
+    );
+
+    for (const [index, step] of cycleSteps.entries()) {
+      const actionStep = step.actionsMade != null;
+      if (actionStep) {
+        if (step.durationTicks !== undefined) {
+          throw new BadRequestException(
+            `cycleSteps[${index}] durationTicks is calculated for action steps`,
+          );
+        }
+      } else if (step.durationTicks == null) {
+        throw new BadRequestException(
+          `cycleSteps[${index}] durationTicks is required for non-action steps`,
+        );
+      }
+
+      if (step.isAfk == null) {
+        throw new BadRequestException(`cycleSteps[${index}] isAfk is required`);
+      }
+    }
+
+    const cycleTotalDurationTicks = cycleSteps.reduce(
+      (total, step) =>
+        total +
+        (step.actionsMade != null
+          ? step.actionsMade * dynamicAction.rollIntervalTicks
+          : (step.durationTicks ?? 0)),
+      0,
+    );
+    if (cycleTotalDurationTicks <= 0) {
+      throw new BadRequestException('Dynamic cycle duration must be greater than zero');
+    }
+
+    this.validateModifierDefinitions(dto);
+
+    return calculationMode;
+  }
+
+  private dynamicRepositoriesOrThrow(manager?: EntityManager): {
+    actionRepo: Repository<VariantAction>;
+    cycleRepo: Repository<VariantCycle>;
+  } {
+    if (manager) {
+      return {
+        actionRepo: manager.getRepository(VariantAction),
+        cycleRepo: manager.getRepository(VariantCycle),
+      };
+    }
+    if (!this.dynamicActionRepo || !this.dynamicCycleRepo) {
+      throw new Error('Dynamic variant repositories are not configured');
+    }
+    return { actionRepo: this.dynamicActionRepo, cycleRepo: this.dynamicCycleRepo };
+  }
+
+  private async removeDynamicConfiguration(
+    variantId: string,
+    manager?: EntityManager,
+  ): Promise<void> {
+    const { actionRepo, cycleRepo } = this.dynamicRepositoriesOrThrow(manager);
+    await cycleRepo.delete({ variant: { id: variantId } });
+    await actionRepo.delete({ variant: { id: variantId } });
+  }
+
+  private async replaceDynamicConfiguration(
+    variant: MethodVariant,
+    dto: VariantConfigurationDto,
+    manager?: EntityManager,
+  ): Promise<void> {
+    if (!dto.dynamicAction || !dto.cycleSteps) {
+      throw new Error('Dynamic variant configuration was not validated before persistence');
+    }
+
+    const { actionRepo, cycleRepo } = this.dynamicRepositoriesOrThrow(manager);
+    await this.removeDynamicConfiguration(variant.id, manager);
+
+    const action = actionRepo.create({
+      id: dto.dynamicAction.id,
+      variant,
+      name: dto.dynamicAction.name,
+      rollIntervalTicks: dto.dynamicAction.rollIntervalTicks,
+      baseSuccessChance: dto.dynamicAction.baseSuccessChance ?? 1,
+      inputs: (dto.dynamicAction.inputs ?? []).map((input) => ({
+        id: input.targetId,
+        itemId: input.id,
+        quantity: input.quantity,
+        condition: input.condition ?? ActionCondition.ALWAYS,
+      })),
+      outputs: (dto.dynamicAction.outputs ?? []).map((output) => ({
+        id: output.targetId,
+        itemId: output.id,
+        quantity: output.quantity,
+        condition: output.condition ?? ActionCondition.ALWAYS,
+      })),
+      skillXp: (dto.dynamicAction.xpGained ?? []).map((entry) => ({
+        id: entry.targetId,
+        skillId: entry.skillId,
+        experience: entry.experience,
+        condition: entry.condition ?? ActionCondition.ALWAYS,
+      })),
+    });
+    const savedAction = await actionRepo.save(action);
+
+    await cycleRepo.save(
+      cycleRepo.create({
+        variant,
+        steps: dto.cycleSteps.map((step) => ({
+          id: step.targetId,
+          stepOrderPosition: step.stepOrderPosition,
+          name: step.name,
+          durationTicks: step.actionsMade == null ? step.durationTicks! : null,
+          clicksMade: step.clicksMade,
+          isAfk: step.isAfk!,
+          actionMade: step.actionsMade == null ? null : savedAction,
+          actionsMade: step.actionsMade ?? null,
+        })),
+      }),
+    );
+  }
+
+  private async assertDynamicTargetIdsBelongToVariant(
+    dto: VariantConfigurationDto,
+    variantId: string,
+    manager: EntityManager,
+  ): Promise<void> {
+    const targetIds = this.getDynamicTargetIds(dto);
+    const actions: VariantAction[] = targetIds.actions.size
+      ? await manager.getRepository(VariantAction).find({
+          where: { id: In([...targetIds.actions]) },
+          relations: ['variant'],
+        })
+      : [];
+    const inputs: VariantActionInput[] = targetIds.actions_inputs.size
+      ? await manager.getRepository(VariantActionInput).find({
+          where: { id: In([...targetIds.actions_inputs]) },
+          relations: ['action', 'action.variant'],
+        })
+      : [];
+    const outputs: VariantActionOutput[] = targetIds.actions_outputs.size
+      ? await manager.getRepository(VariantActionOutput).find({
+          where: { id: In([...targetIds.actions_outputs]) },
+          relations: ['action', 'action.variant'],
+        })
+      : [];
+    const skillXp: VariantActionSkillXp[] = targetIds.actions_skill_xp.size
+      ? await manager.getRepository(VariantActionSkillXp).find({
+          where: { id: In([...targetIds.actions_skill_xp]) },
+          relations: ['action', 'action.variant'],
+        })
+      : [];
+    const cycleSteps: VariantCycleStep[] = targetIds.cycle_steps.size
+      ? await manager.getRepository(VariantCycleStep).find({
+          where: { id: In([...targetIds.cycle_steps]) },
+          relations: ['cycle', 'cycle.variant'],
+        })
+      : [];
+
+    const assertOwners = (targetType: ModifierTargetType, owners: Array<string | undefined>) => {
+      if (owners.some((ownerId) => ownerId !== variantId)) {
+        throw new BadRequestException(
+          `${targetType} target IDs must belong to the dynamic variant being saved`,
+        );
+      }
+    };
+
+    assertOwners(
+      'actions',
+      actions.map((action) => action.variant?.id),
+    );
+    assertOwners(
+      'actions_inputs',
+      inputs.map((input) => input.action?.variant?.id),
+    );
+    assertOwners(
+      'actions_outputs',
+      outputs.map((output) => output.action?.variant?.id),
+    );
+    assertOwners(
+      'actions_skill_xp',
+      skillXp.map((entry) => entry.action?.variant?.id),
+    );
+    assertOwners(
+      'cycle_steps',
+      cycleSteps.map((step) => step.cycle?.variant?.id),
+    );
+  }
+
+  private validateModifierValue(valueType: string, value: unknown, path: string): void {
+    if (valueType === 'constant') {
+      if ((typeof value === 'number' && Number.isFinite(value)) || typeof value === 'boolean')
+        return;
+      throw new BadRequestException(
+        `${path} must be a finite number or boolean for value_type "constant"`,
+      );
+    }
+
+    if (!value || typeof value !== 'object' || Array.isArray(value)) {
+      throw new BadRequestException(`${path} must be a curve object for value_type "curve"`);
+    }
+    const curve = value as { interpolation?: unknown; points?: unknown };
+    if (
+      curve.interpolation !== 'linear' ||
+      !Array.isArray(curve.points) ||
+      curve.points.length < 2
+    ) {
+      throw new BadRequestException(
+        `${path} must contain interpolation "linear" and at least two points for value_type "curve"`,
+      );
+    }
+    let previousInput = -Infinity;
+    for (const [index, point] of curve.points.entries()) {
+      if (!point || typeof point !== 'object' || Array.isArray(point)) {
+        throw new BadRequestException(`${path}.points[${index}] must be an object`);
+      }
+      const candidate = point as { input?: unknown; output?: unknown };
+      if (
+        typeof candidate.input !== 'number' ||
+        !Number.isFinite(candidate.input) ||
+        typeof candidate.output !== 'number' ||
+        !Number.isFinite(candidate.output) ||
+        candidate.input <= previousInput
+      ) {
+        throw new BadRequestException(
+          `${path}.points must have finite numeric input/output values with strictly increasing input`,
+        );
+      }
+      previousInput = candidate.input;
+    }
+  }
+
+  private getDynamicTargetIds(
+    dto: VariantConfigurationDto,
+  ): Record<ModifierTargetType, Set<string>> {
+    return {
+      actions: new Set(dto.dynamicAction?.id ? [dto.dynamicAction.id] : []),
+      actions_inputs: new Set(
+        (dto.dynamicAction?.inputs ?? []).flatMap((input) =>
+          input.targetId ? [input.targetId] : [],
+        ),
+      ),
+      actions_outputs: new Set(
+        (dto.dynamicAction?.outputs ?? []).flatMap((output) =>
+          output.targetId ? [output.targetId] : [],
+        ),
+      ),
+      actions_skill_xp: new Set(
+        (dto.dynamicAction?.xpGained ?? []).flatMap((xp) => (xp.targetId ? [xp.targetId] : [])),
+      ),
+      cycle_steps: new Set(
+        (dto.cycleSteps ?? []).flatMap((step) => (step.targetId ? [step.targetId] : [])),
+      ),
+    };
+  }
+
+  private validateModifierDefinitions(dto: VariantConfigurationDto): void {
+    const modifiers = dto.modifiers;
+    if (modifiers === undefined) return;
+    if (this.resolveCalculationMode(dto) !== CalculationMode.DYNAMIC) {
+      throw new BadRequestException('modifiers are only valid when calculationMode is dynamic');
+    }
+
+    const targetIds = this.getDynamicTargetIds(dto);
+    const seenModifierKeys = new Set<string>();
+    for (const [modifierIndex, modifier] of modifiers.entries()) {
+      if (modifier.type === 'skill_level' && !modifier.skill_id) {
+        throw new BadRequestException(
+          `modifiers[${modifierIndex}].skill_id is required for skill_level`,
+        );
+      }
+      if (modifier.type !== 'skill_level' && modifier.skill_id !== undefined) {
+        throw new BadRequestException(
+          `modifiers[${modifierIndex}].skill_id is only valid for skill_level`,
+        );
+      }
+      const modifierKey = `${modifier.type}:${modifier.type === 'skill_level' ? modifier.skill_id : modifier.name.toLowerCase()}`;
+      if (seenModifierKeys.has(modifierKey)) {
+        throw new BadRequestException('modifier names must be unique per variant and type');
+      }
+      seenModifierKeys.add(modifierKey);
+
+      for (const [effectIndex, effect] of modifier.effects.entries()) {
+        const path = `modifiers[${modifierIndex}].effects[${effectIndex}].value`;
+        this.validateModifierValue(effect.value_type, effect.value, path);
+        if (effect.value_type === 'curve' && modifier.type !== 'skill_level') {
+          throw new BadRequestException(`${path} curves are only valid for skill_level modifiers`);
+        }
+        if (!MODIFIER_TARGET_PROPERTIES[effect.target_type].includes(effect.target_property)) {
+          throw new BadRequestException(
+            `modifiers[${modifierIndex}].effects[${effectIndex}].target_property is not valid for ${effect.target_type}`,
+          );
+        }
+        if (!targetIds[effect.target_type].has(effect.target_id)) {
+          throw new BadRequestException(
+            `modifiers[${modifierIndex}].effects[${effectIndex}].target_id must identify a target in this dynamic variant. Include its id/targetId in the dynamic configuration.`,
+          );
+        }
+        if (effect.target_property === 'isAfk') {
+          if (
+            effect.value_type !== 'constant' ||
+            typeof effect.value !== 'boolean' ||
+            effect.operation !== 'set'
+          ) {
+            throw new BadRequestException(`${path} can only set a boolean isAfk value`);
+          }
+        } else if (typeof effect.value === 'boolean') {
+          throw new BadRequestException(`${path} must be numeric for ${effect.target_property}`);
+        }
+      }
+    }
+  }
+
+  private validateRetainedModifierTargets(
+    variant: MethodVariant,
+    dto: VariantConfigurationDto,
+    calculationMode: CalculationMode,
+  ): void {
+    if (calculationMode !== CalculationMode.DYNAMIC || dto.modifiers !== undefined) return;
+
+    const targetIds = this.getDynamicTargetIds(dto);
+    for (const modifier of variant.modifiers ?? []) {
+      for (const effect of modifier.effects ?? []) {
+        if (!targetIds[effect.targetType].has(effect.targetId)) {
+          throw new BadRequestException(
+            `Retained modifier effect ${effect.id} targets an entity that is not present in the updated dynamic configuration`,
+          );
+        }
+      }
+    }
+  }
+
+  private async replaceModifiers(
+    variant: MethodVariant,
+    modifiers: ModifierDto[] | undefined,
+    manager: EntityManager,
+  ): Promise<void> {
+    if (modifiers === undefined) return;
+    const repository = manager.getRepository(Modifier);
+    await repository.delete({ variantId: variant.id });
+    variant.modifiers = [];
+    if (modifiers.length === 0) return;
+    variant.modifiers = await repository.save(
+      modifiers.map((modifier) =>
+        repository.create({
+          variant,
+          variantId: variant.id,
+          name: modifier.name,
+          type: modifier.type,
+          skillId: modifier.skill_id ?? null,
+          effects: modifier.effects.map((effect) => ({
+            targetType: effect.target_type,
+            targetId: effect.target_id,
+            targetProperty: effect.target_property,
+            operation: effect.operation,
+            valueType: effect.value_type,
+            value: effect.value as boolean | number | Record<string, unknown>,
+            priority: effect.priority ?? 100,
+          })),
+        }),
+      ),
+    );
+  }
+
+  private async replaceFixedIoItems(
+    variant: MethodVariant,
+    dto: VariantConfigurationDto,
+    manager?: EntityManager,
+  ): Promise<void> {
+    const ioRepo = manager?.getRepository(VariantIoItem) ?? this.ioRepo;
+    await ioRepo.delete({ variant: { id: variant.id } });
+    const newItems = [
+      ...(dto.inputs ?? []).map((input) =>
+        ioRepo.create({
+          variant,
+          itemId: input.id,
+          type: 'input',
+          quantity: input.quantity,
+          reason: input.reason ?? null,
+        }),
+      ),
+      ...(dto.outputs ?? []).map((output) =>
+        ioRepo.create({
+          variant,
+          itemId: output.id,
+          type: 'output',
+          quantity: output.quantity,
+          reason: output.reason ?? null,
+        }),
+      ),
+    ];
+    if (newItems.length > 0) {
+      await ioRepo.save(newItems);
+    }
+    variant.ioItems = newItems;
+  }
+
+  private async persistVariantConfiguration(
+    variant: MethodVariant,
+    dto: VariantConfigurationDto,
+    calculationMode: CalculationMode,
+    inputs: VariantConfigurationDto['inputs'] = [],
+    outputs: VariantConfigurationDto['outputs'] = [],
+    manager?: EntityManager,
+  ): Promise<void> {
+    const persist = async (transactionManager: EntityManager): Promise<void> => {
+      const ioRepo = transactionManager.getRepository(VariantIoItem);
+
+      if (calculationMode === CalculationMode.DYNAMIC) {
+        variant.actionType = null;
+        variant.actionsPerHour = null;
+        variant.xpHour = null;
+        variant.clickIntensity = null;
+        variant.afkiness = null;
+        await ioRepo.delete({ variant: { id: variant.id } });
+        variant.ioItems = [];
+        await this.assertDynamicTargetIdsBelongToVariant(dto, variant.id, transactionManager);
+        await this.replaceDynamicConfiguration(variant, dto, transactionManager);
+        await this.replaceModifiers(variant, dto.modifiers, transactionManager);
+      } else {
+        await this.removeDynamicConfiguration(variant.id, transactionManager);
+        await this.replaceModifiers(variant, [], transactionManager);
+        await this.replaceFixedIoItems(variant, { ...dto, inputs, outputs }, transactionManager);
+      }
+
+      await transactionManager.getRepository(MethodVariant).save(variant);
+    };
+
+    if (manager) {
+      await persist(manager);
+      return;
+    }
+
+    await this.variantRepo.manager.transaction(async (transactionManager) => {
+      await persist(transactionManager);
+    });
+  }
+
   private collectItemIdsFromVariantPayload(
     inputs: VariantItemPayload[] = [],
     outputs: VariantItemPayload[] = [],
@@ -2329,7 +2949,13 @@ export class MethodsService implements OnModuleDestroy {
       createDto.variants.map((variant) => ({
         variantTitle: this.normalizeVariantTitle(variant.label),
         members: variant.members ?? false,
-        itemIds: this.collectItemIdsFromVariantPayload(variant.inputs, variant.outputs),
+        itemIds:
+          this.resolveCalculationMode(variant) === CalculationMode.DYNAMIC
+            ? this.collectItemIdsFromVariantPayload(
+                variant.dynamicAction?.inputs,
+                variant.dynamicAction?.outputs,
+              )
+            : this.collectItemIdsFromVariantPayload(variant.inputs, variant.outputs),
       })),
     );
   }
@@ -2342,7 +2968,14 @@ export class MethodsService implements OnModuleDestroy {
       {
         variantTitle: this.normalizeVariantTitle(updateDto.label ?? existingVariant.label),
         members: updateDto.members ?? existingVariant.members ?? false,
-        itemIds: this.collectItemIdsFromVariantPayload(updateDto.inputs, updateDto.outputs),
+        itemIds:
+          this.resolveCalculationMode(updateDto, existingVariant.calculationMode) ===
+          CalculationMode.DYNAMIC
+            ? this.collectItemIdsFromVariantPayload(
+                updateDto.dynamicAction?.inputs,
+                updateDto.dynamicAction?.outputs,
+              )
+            : this.collectItemIdsFromVariantPayload(updateDto.inputs, updateDto.outputs),
       },
     ]);
   }
@@ -2359,82 +2992,89 @@ export class MethodsService implements OnModuleDestroy {
         return {
           variantTitle: this.normalizeVariantTitle(variant.label ?? existingVariant?.label),
           members: variant.members ?? existingVariant?.members ?? false,
-          itemIds: this.collectItemIdsFromVariantPayload(variant.inputs, variant.outputs),
+          itemIds:
+            this.resolveCalculationMode(variant, existingVariant?.calculationMode) ===
+            CalculationMode.DYNAMIC
+              ? this.collectItemIdsFromVariantPayload(
+                  variant.dynamicAction?.inputs,
+                  variant.dynamicAction?.outputs,
+                )
+              : this.collectItemIdsFromVariantPayload(variant.inputs, variant.outputs),
         };
       }),
     );
   }
 
   async create(createDto: CreateMethodDto, authenticatedUserId: string): Promise<MethodDto> {
+    for (const variant of createDto.variants) {
+      this.validateVariantConfiguration(variant);
+    }
     await this.validateCreateIconReferences(createDto);
     await this.validateCreateVariantMembership(createDto);
 
     const creator = await this.getMethodCreatorOrThrow(authenticatedUserId);
     const { name, description, category, enabled, variants, icon_id, iconSource } = createDto;
-    const method = this.methodRepo.create({
-      name,
-      description,
-      category,
-      enabled,
-      iconId: icon_id,
-      iconSource,
-      createdBy: creator.id,
-      isOfficial: creator.role === 'super_admin',
-    });
-    method.slug = await this.generateMethodSlug(name);
-    await this.methodRepo.save(method);
-
-    for (const v of variants) {
-      const variant = this.variantRepo.create({
-        method,
-        label: v.label,
-        actionsPerHour: v.actionsPerHour,
-        actionType: v.actionType,
-        xpHour: v.xpHour,
-        clickIntensity: v.clickIntensity,
-        afkiness: v.afkiness,
-        riskLevel: v.riskLevel,
-        iconId: v.icon_id,
-        iconSource: v.iconSource,
-        description: v.description ?? null,
-        wilderness: v.wilderness ?? false,
-        members: v.members ?? false,
-        requirements: v.requirements,
-        recommendations: v.recommendations,
+    const slug = await this.generateMethodSlug(name);
+    const methodId = await this.methodRepo.manager.transaction(async (manager) => {
+      const methodRepo = manager.getRepository(Method);
+      const variantRepo = manager.getRepository(MethodVariant);
+      const method = methodRepo.create({
+        name,
+        description,
+        category,
+        enabled,
+        iconId: icon_id,
+        iconSource,
+        createdBy: creator.id,
+        isOfficial: creator.role === 'super_admin',
+        slug,
       });
-      variant.slug = await this.generateVariantSlug(method.id, v.label);
-      await this.variantRepo.save(variant);
+      await methodRepo.save(method);
 
-      for (const input of v.inputs) {
-        const io = this.ioRepo.create({
-          variant,
-          itemId: input.id,
-          type: 'input',
-          quantity: input.quantity,
-          reason: input.reason ?? null,
+      for (const v of variants) {
+        const calculationMode = this.resolveCalculationMode(v);
+        const variant = variantRepo.create({
+          method,
+          label: v.label,
+          calculationMode,
+          actionsPerHour: calculationMode === CalculationMode.FIXED ? v.actionsPerHour! : null,
+          actionType: calculationMode === CalculationMode.FIXED ? v.actionType! : null,
+          xpHour: calculationMode === CalculationMode.FIXED ? (v.xpHour ?? null) : null,
+          clickIntensity:
+            calculationMode === CalculationMode.FIXED ? (v.clickIntensity ?? null) : null,
+          afkiness: calculationMode === CalculationMode.FIXED ? (v.afkiness ?? null) : null,
+          riskLevel: v.riskLevel,
+          iconId: v.icon_id,
+          iconSource: v.iconSource,
+          description: v.description ?? null,
+          wilderness: v.wilderness ?? false,
+          members: v.members ?? false,
+          requirements: v.requirements,
+          recommendations: v.recommendations,
         });
-        await this.ioRepo.save(io);
+        variant.slug = await this.generateVariantSlug(method.id, v.label);
+        await variantRepo.save(variant);
+
+        if (calculationMode === CalculationMode.DYNAMIC) {
+          await this.assertDynamicTargetIdsBelongToVariant(v, variant.id, manager);
+          await this.replaceDynamicConfiguration(variant, v, manager);
+          await this.replaceModifiers(variant, v.modifiers, manager);
+        } else {
+          await this.replaceFixedIoItems(variant, v, manager);
+        }
       }
 
-      for (const output of v.outputs) {
-        const io = this.ioRepo.create({
-          variant,
-          itemId: output.id,
-          type: 'output',
-          quantity: output.quantity,
-          reason: output.reason ?? null,
-        });
-        await this.ioRepo.save(io);
-      }
-    }
-    return this.findOne(method.id);
+      return method.id;
+    });
+
+    return this.findOne(methodId);
   }
 
   async findAll(page = 1, perPage = 10): Promise<{ data: MethodDto[]; total: number }> {
     const [methods, total] = await this.methodRepo.findAndCount({
       skip: (page - 1) * perPage,
       take: perPage,
-      relations: ['variants', 'variants.ioItems'],
+      ...DYNAMIC_VARIANT_LOAD_OPTIONS,
       order: { createdAt: 'ASC' },
     });
     return { data: methods.map((m) => this.toDto(m)), total };
@@ -2443,7 +3083,7 @@ export class MethodsService implements OnModuleDestroy {
   async findOne(id: string): Promise<MethodDto> {
     const method = await this.methodRepo.findOne({
       where: { id },
-      relations: ['variants', 'variants.ioItems'],
+      ...DYNAMIC_VARIANT_LOAD_OPTIONS,
     });
     if (!method) throw new NotFoundException(`Method ${id} not found`);
     return this.toDto(method);
@@ -2452,142 +3092,142 @@ export class MethodsService implements OnModuleDestroy {
   async update(id: string, updateDto: UpdateMethodDto): Promise<MethodDto> {
     const method = await this.methodRepo.findOne({
       where: { id },
-      relations: ['variants', 'variants.ioItems'],
+      ...DYNAMIC_VARIANT_LOAD_OPTIONS,
     });
     if (!method) {
       throw new NotFoundException(`Method ${id} not found`);
     }
 
+    const existingVariantsById = new Map(method.variants.map((variant) => [variant.id, variant]));
+    for (const variant of updateDto.variants ?? []) {
+      this.validateVariantConfiguration(
+        variant,
+        variant.id ? existingVariantsById.get(variant.id)?.calculationMode : undefined,
+      );
+    }
     await this.validateUpdateIconReferences(method, updateDto);
     await this.validateUpdateMethodVariantMembership(method, updateDto);
 
     const { variants = [], name, description, category, enabled, icon_id, iconSource } = updateDto;
+    const updatedMethodId = await this.methodRepo.manager.transaction(async (manager) => {
+      const methodRepo = manager.getRepository(Method);
+      const variantRepo = manager.getRepository(MethodVariant);
 
-    if (name !== undefined) {
-      method.name = name;
-      method.slug = await this.generateMethodSlug(name, id);
-    }
-    if (description !== undefined) method.description = description;
-    if (category !== undefined) method.category = category;
-    if (icon_id !== undefined) {
-      method.iconId = icon_id;
-      method.iconSource = iconSource!;
-    }
-    if (enabled !== undefined) method.enabled = enabled;
-
-    const existingVariants = new Map(method.variants.map((v) => [v.id, v]));
-    const updatedVariants: MethodVariant[] = [];
-
-    for (const v of variants) {
-      if (v.id && existingVariants.has(v.id)) {
-        const variant = existingVariants.get(v.id)!;
-        const {
-          inputs = [],
-          outputs = [],
-          snapshotName: _snapshotName,
-          snapshotDescription: _snapshotDescription,
-          snapshotDate: _snapshotDate,
-          icon_id: variantIconId,
-          iconSource: variantIconSource,
-          ...rest
-        } = v;
-        Object.assign(variant, rest);
-        if (variantIconId !== undefined) {
-          variant.iconId = variantIconId;
-          variant.iconSource = variantIconSource!;
-        }
-
-        if (v.label) {
-          variant.slug = await this.generateVariantSlug(method.id, v.label, v.id);
-        }
-
-        await this.ioRepo.delete({ variant: { id: variant.id } });
-        const newItems: VariantIoItem[] = [];
-        for (const input of inputs) {
-          newItems.push(
-            this.ioRepo.create({
-              variant,
-              itemId: input.id,
-              type: 'input',
-              quantity: input.quantity,
-              reason: input.reason ?? null,
-            }),
-          );
-        }
-        for (const output of outputs) {
-          newItems.push(
-            this.ioRepo.create({
-              variant,
-              itemId: output.id,
-              type: 'output',
-              quantity: output.quantity,
-              reason: output.reason ?? null,
-            }),
-          );
-        }
-        variant.ioItems = newItems;
-        updatedVariants.push(variant);
-      } else {
-        const {
-          inputs = [],
-          outputs = [],
-          label = '',
-          snapshotName: _snapshotName,
-          snapshotDescription: _snapshotDescription,
-          snapshotDate: _snapshotDate,
-          icon_id: variantIconId,
-          iconSource: variantIconSource,
-          ...rest
-        } = v;
-        const variant = this.variantRepo.create({
-          method,
-          label,
-          iconId: variantIconId,
-          iconSource: variantIconSource!,
-          ...rest,
-        });
-        variant.slug = await this.generateVariantSlug(method.id, label);
-        await this.variantRepo.save(variant);
-        const newItems: VariantIoItem[] = [];
-        for (const input of inputs) {
-          newItems.push(
-            this.ioRepo.create({
-              variant,
-              itemId: input.id,
-              type: 'input',
-              quantity: input.quantity,
-              reason: input.reason ?? null,
-            }),
-          );
-        }
-        for (const output of outputs) {
-          newItems.push(
-            this.ioRepo.create({
-              variant,
-              itemId: output.id,
-              type: 'output',
-              quantity: output.quantity,
-              reason: output.reason ?? null,
-            }),
-          );
-        }
-        if (newItems.length) {
-          await this.ioRepo.save(newItems);
-        }
-        variant.ioItems = newItems;
-        updatedVariants.push(variant);
+      if (name !== undefined) {
+        method.name = name;
+        method.slug = await this.generateMethodSlug(name, id);
       }
-    }
+      if (description !== undefined) method.description = description;
+      if (category !== undefined) method.category = category;
+      if (icon_id !== undefined) {
+        method.iconId = icon_id;
+        method.iconSource = iconSource!;
+      }
+      if (enabled !== undefined) method.enabled = enabled;
 
-    const dtoIds = new Set(variants.filter((v) => v.id).map((v) => v.id!));
-    const toRemove = method.variants.filter((v) => !dtoIds.has(v.id));
-    if (toRemove.length) {
-      await this.variantRepo.delete(toRemove.map((v) => v.id));
-    }
+      const existingVariants = existingVariantsById;
+      const updatedVariants: MethodVariant[] = [];
 
-    method.variants = updatedVariants;
-    await this.methodRepo.save(method);
-    return this.findOne(id);
+      for (const v of variants) {
+        if (v.id && existingVariants.has(v.id)) {
+          const variant = existingVariants.get(v.id)!;
+          const calculationMode = this.resolveCalculationMode(v, variant.calculationMode);
+          this.validateRetainedModifierTargets(variant, v, calculationMode);
+          const {
+            inputs = [],
+            outputs = [],
+            dynamicAction: _dynamicAction,
+            cycleSteps: _cycleSteps,
+            modifiers: _modifiers,
+            calculationMode: _calculationMode,
+            snapshotName: _snapshotName,
+            snapshotDescription: _snapshotDescription,
+            snapshotDate: _snapshotDate,
+            icon_id: variantIconId,
+            iconSource: variantIconSource,
+            ...rest
+          } = v;
+          Object.assign(variant, rest);
+          if (variantIconId !== undefined) {
+            variant.iconId = variantIconId;
+            variant.iconSource = variantIconSource!;
+          }
+
+          if (v.label) {
+            variant.slug = await this.generateVariantSlug(method.id, v.label, v.id);
+          }
+
+          variant.calculationMode = calculationMode;
+          await this.persistVariantConfiguration(
+            variant,
+            v,
+            calculationMode,
+            inputs,
+            outputs,
+            manager,
+          );
+          updatedVariants.push(variant);
+        } else {
+          const {
+            inputs = [],
+            outputs = [],
+            label = '',
+            dynamicAction: _dynamicAction,
+            cycleSteps: _cycleSteps,
+            modifiers: _modifiers,
+            calculationMode: _calculationMode,
+            snapshotName: _snapshotName,
+            snapshotDescription: _snapshotDescription,
+            snapshotDate: _snapshotDate,
+            icon_id: variantIconId,
+            iconSource: variantIconSource,
+            ...rest
+          } = v;
+          const variant = variantRepo.create({
+            method,
+            label,
+            iconId: variantIconId,
+            iconSource: variantIconSource!,
+            ...rest,
+          });
+          const calculationMode = this.resolveCalculationMode(v);
+          variant.calculationMode = calculationMode;
+          if (calculationMode === CalculationMode.DYNAMIC) {
+            variant.actionType = null;
+            variant.actionsPerHour = null;
+            variant.xpHour = null;
+            variant.clickIntensity = null;
+            variant.afkiness = null;
+          }
+          variant.slug = await this.generateVariantSlug(method.id, label);
+          await variantRepo.save(variant);
+          if (calculationMode === CalculationMode.DYNAMIC) {
+            await this.assertDynamicTargetIdsBelongToVariant(v, variant.id, manager);
+            await this.replaceDynamicConfiguration(variant, v, manager);
+            await this.replaceModifiers(variant, v.modifiers, manager);
+            variant.ioItems = [];
+          } else {
+            await this.replaceFixedIoItems(variant, { ...v, inputs, outputs }, manager);
+          }
+          updatedVariants.push(variant);
+        }
+      }
+
+      const dtoIds = new Set(variants.filter((v) => v.id).map((v) => v.id!));
+      const toRemove = method.variants.filter((v) => !dtoIds.has(v.id));
+      if (toRemove.length) {
+        for (const variant of toRemove) {
+          await this.removeDynamicConfiguration(variant.id, manager);
+        }
+        await variantRepo.delete(toRemove.map((v) => v.id));
+      }
+
+      method.variants = updatedVariants;
+      await methodRepo.save(method);
+      return method.id;
+    });
+
+    return this.findOne(updatedMethodId);
   }
 
   async updateBasic(id: string, updateDto: UpdateMethodBasicDto): Promise<MethodDto> {
@@ -2608,7 +3248,7 @@ export class MethodsService implements OnModuleDestroy {
     await this.methodRepo.save(method);
     const reloaded = await this.methodRepo.findOne({
       where: { id },
-      relations: ['variants', 'variants.ioItems'],
+      ...DYNAMIC_VARIANT_LOAD_OPTIONS,
     });
     return this.toDto(reloaded!);
   }
@@ -2620,16 +3260,37 @@ export class MethodsService implements OnModuleDestroy {
   ): Promise<MethodDto> {
     const variant = await this.variantRepo.findOne({
       where: { id },
-      relations: ['ioItems', 'method'],
+      relations: [
+        'ioItems',
+        'method',
+        'dynamicAction',
+        'dynamicAction.inputs',
+        'dynamicAction.outputs',
+        'dynamicAction.skillXp',
+        'dynamicCycle',
+        'dynamicCycle.steps',
+        'modifiers',
+        'modifiers.effects',
+      ],
+      relationLoadStrategy: 'query',
     });
     if (!variant) throw new NotFoundException(`Variant ${id} not found`);
 
+    const calculationMode = this.validateVariantConfiguration(dto, variant.calculationMode);
+    this.validateRetainedModifierTargets(variant, dto, calculationMode);
+    if (generateSnapshot && calculationMode === CalculationMode.DYNAMIC) {
+      throw new BadRequestException('Snapshots are not supported for dynamic variants');
+    }
     await this.validateVariantIconReference(dto);
     await this.validateUpdateVariantMembership(variant, dto);
 
     const {
       inputs = [],
       outputs = [],
+      dynamicAction: _dynamicAction,
+      cycleSteps: _cycleSteps,
+      modifiers: _modifiers,
+      calculationMode: _calculationMode,
       snapshotName,
       snapshotDescription,
       snapshotDate,
@@ -2647,35 +3308,8 @@ export class MethodsService implements OnModuleDestroy {
       variant.slug = await this.generateVariantSlug(variant.method.id, dto.label, id);
     }
 
-    // Remove existing IO items to avoid duplicates
-    await this.ioRepo.delete({ variant: { id } });
-
-    const newItems: VariantIoItem[] = [];
-    for (const input of inputs) {
-      newItems.push(
-        this.ioRepo.create({
-          variant,
-          itemId: input.id,
-          type: 'input',
-          quantity: input.quantity,
-          reason: input.reason ?? null,
-        }),
-      );
-    }
-    for (const output of outputs) {
-      newItems.push(
-        this.ioRepo.create({
-          variant,
-          itemId: output.id,
-          type: 'output',
-          quantity: output.quantity,
-          reason: output.reason ?? null,
-        }),
-      );
-    }
-
-    variant.ioItems = newItems;
-    await this.variantRepo.save(variant);
+    variant.calculationMode = calculationMode;
+    await this.persistVariantConfiguration(variant, dto, calculationMode, inputs, outputs);
 
     if (generateSnapshot) {
       if (!snapshotName) {
@@ -2762,12 +3396,16 @@ export class MethodsService implements OnModuleDestroy {
   }
 
   private async getAllMethodsProfits(): Promise<Record<string, ProfitRecord>> {
-    const hashRaw = await this.redis.call('HGETALL', this.methodsProfitsHashKey);
+    const hashRaw = await this.redis.call('HGETALL', marketCacheKey(this.methodsProfitsHashKey));
     return this.parseHashProfits(hashRaw);
   }
 
   private async getMethodProfits(methodId: string): Promise<ProfitRecord> {
-    const hashRaw = await this.redis.call('HGET', this.methodsProfitsHashKey, methodId);
+    const hashRaw = await this.redis.call(
+      'HGET',
+      marketCacheKey(this.methodsProfitsHashKey),
+      methodId,
+    );
     return this.parseProfitRecordString(hashRaw) ?? {};
   }
 
@@ -2816,7 +3454,11 @@ export class MethodsService implements OnModuleDestroy {
     if (ids.length === 0) return {};
 
     const fields = ids.map(String);
-    const hashRaw = await this.redis.call('HMGET', this.itemPricesHashKey, ...fields);
+    const hashRaw = await this.redis.call(
+      'HMGET',
+      marketCacheKey(this.itemPricesHashKey),
+      ...fields,
+    );
     const rows: unknown[] = Array.isArray(hashRaw) ? hashRaw : [];
 
     const result: Record<number, ItemPrice> = {};
@@ -2853,7 +3495,11 @@ export class MethodsService implements OnModuleDestroy {
     if (ids.length === 0) return {};
 
     const fields = ids.map(String);
-    const hashRaw = await this.redis.call('HMGET', this.itemVolumes24hHashKey, ...fields);
+    const hashRaw = await this.redis.call(
+      'HMGET',
+      marketCacheKey(this.itemVolumes24hHashKey),
+      ...fields,
+    );
     const rows: unknown[] = Array.isArray(hashRaw) ? hashRaw : [];
 
     const result: Record<number, ItemVolume24h> = {};
@@ -2916,6 +3562,7 @@ export class MethodsService implements OnModuleDestroy {
 
     const placeholders = normalizedVariantIds.map((_, index) => `$${index + 1}`).join(', ');
     const sinceParam = normalizedVariantIds.length + 1;
+    const marketModeParam = sinceParam + 1;
     const rawRows = (await this.historyRepo.query(
       `
         SELECT
@@ -2926,9 +3573,10 @@ export class MethodsService implements OnModuleDestroy {
         FROM variant_history
         WHERE variant_id IN (${placeholders})
           AND "timestamp" >= $${sinceParam}
+          AND market_mode = $${marketModeParam}
         GROUP BY variant_id
       `,
-      [...normalizedVariantIds, since.toISOString()],
+      [...normalizedVariantIds, since.toISOString(), getMarketMode()],
     )) as unknown;
 
     const rows = Array.isArray(rawRows) ? (rawRows as VariantSafety24hRow[]) : [];
@@ -3027,6 +3675,7 @@ export class MethodsService implements OnModuleDestroy {
     const variantPlaceholders = variantIds.map((_, index) => `$${index + 1}`).join(', ');
     const previousStartParam = variantIds.length + 1;
     const currentEndParam = variantIds.length + 2;
+    const marketModeParam = variantIds.length + 3;
     const rawRows = (await this.historyRepo.query(
       `
         SELECT
@@ -3038,9 +3687,15 @@ export class MethodsService implements OnModuleDestroy {
         WHERE variant_id IN (${variantPlaceholders})
           AND "timestamp" >= $${previousStartParam}
           AND "timestamp" <= $${currentEndParam}
+          AND market_mode = $${marketModeParam}
         ORDER BY variant_id, "timestamp" ASC
       `,
-      [...variantIds, previousPeriodStart.toISOString(), currentPeriodEnd.toISOString()],
+      [
+        ...variantIds,
+        previousPeriodStart.toISOString(),
+        currentPeriodEnd.toISOString(),
+        getMarketMode(),
+      ],
     )) as unknown;
     const rows = Array.isArray(rawRows) ? (rawRows as ProfitGrowthPeriodRow[]) : [];
 
@@ -3275,7 +3930,7 @@ export class MethodsService implements OnModuleDestroy {
         enabled: filters.enabled,
         ...(filters.isOfficial != null ? { isOfficial: filters.isOfficial } : {}),
       },
-      relations: ['variants', 'variants.ioItems'],
+      ...DYNAMIC_VARIANT_LOAD_OPTIONS,
     });
     const variantCounts = allEntities.reduce<Record<string, number>>((acc, method) => {
       acc[method.id] = method.variants.length;
@@ -3336,6 +3991,8 @@ export class MethodsService implements OnModuleDestroy {
             slug,
             icon_id,
             iconSource,
+            calculationMode,
+            actionsPerHour,
             actionType,
             clickIntensity,
             afkiness,
@@ -3352,6 +4009,8 @@ export class MethodsService implements OnModuleDestroy {
             slug,
             icon_id,
             iconSource,
+            calculationMode,
+            actionsPerHour,
             actionType,
             xpHour,
             label,
@@ -3496,7 +4155,7 @@ export class MethodsService implements OnModuleDestroy {
             enabled: filters.enabled,
             ...(filters.isOfficial != null ? { isOfficial: filters.isOfficial } : {}),
           },
-          relations: ['variants', 'variants.ioItems'],
+          ...DYNAMIC_VARIANT_LOAD_OPTIONS,
         }),
     );
     const variantCounts = allEntities.reduce<Record<string, number>>((acc, method) => {
@@ -3562,6 +4221,8 @@ export class MethodsService implements OnModuleDestroy {
             slug,
             icon_id,
             iconSource,
+            calculationMode,
+            actionsPerHour,
             actionType,
             clickIntensity,
             afkiness,
@@ -3578,6 +4239,8 @@ export class MethodsService implements OnModuleDestroy {
             slug,
             icon_id,
             iconSource,
+            calculationMode,
+            actionsPerHour,
             actionType,
             xpHour,
             label,
@@ -3801,6 +4464,7 @@ export class MethodsService implements OnModuleDestroy {
           where: {
             variant: { id: variantId },
             timestamp: LessThanOrEqual(pastDate),
+            marketMode: getMarketMode(),
           },
           order: { timestamp: 'DESC' },
         });
@@ -3815,10 +4479,267 @@ export class MethodsService implements OnModuleDestroy {
     return trends;
   }
 
+  private getModifierEffectValue(
+    modifier: Modifier,
+    effect: ModifierEffect,
+    selectionValue: unknown,
+  ): boolean | number {
+    if (effect.valueType === 'constant') return effect.value as boolean | number;
+    if (modifier.type !== 'skill_level' || typeof selectionValue !== 'number') {
+      throw new BadRequestException('Curve modifiers require a selected skill_level value');
+    }
+    const curve = effect.value as {
+      interpolation: 'linear';
+      points: Array<{ input: number; output: number }>;
+    };
+    const points = curve.points;
+    if (selectionValue <= points[0].input) return points[0].output;
+    if (selectionValue >= points[points.length - 1].input) return points[points.length - 1].output;
+    const upperIndex = points.findIndex((point) => point.input >= selectionValue);
+    const upper = points[upperIndex];
+    const lower = points[upperIndex - 1];
+    const ratio = (selectionValue - lower.input) / (upper.input - lower.input);
+    return lower.output + (upper.output - lower.output) * ratio;
+  }
+
+  private applyModifierOperation(
+    current: unknown,
+    effect: ModifierEffect,
+    modifier: Modifier,
+    selectionValue: unknown,
+  ): boolean | number {
+    const value = this.getModifierEffectValue(modifier, effect, selectionValue);
+    if (typeof current === 'boolean') {
+      if (effect.operation !== 'set' || typeof value !== 'boolean') {
+        throw new BadRequestException(`Modifier effect ${effect.id} can only set a boolean value`);
+      }
+      return value;
+    }
+    const numericCurrent =
+      typeof current === 'number'
+        ? current
+        : typeof current === 'string' && current.trim() !== ''
+          ? Number(current)
+          : Number.NaN;
+    if (!Number.isFinite(numericCurrent) || typeof value !== 'number') {
+      throw new BadRequestException(`Modifier effect ${effect.id} requires numeric values`);
+    }
+    if (effect.operation === 'set') return value;
+    if (effect.operation === 'add') return numericCurrent + value;
+    return numericCurrent * value;
+  }
+
+  private applyEffectToDynamicConfiguration(
+    action: VariantAction,
+    steps: VariantCycle['steps'],
+    modifier: Modifier,
+    effect: ModifierEffect,
+    selectionValue: unknown,
+  ): void {
+    const collections: Record<ModifierTargetType, Array<Record<string, unknown>>> = {
+      actions: [action as unknown as Record<string, unknown>],
+      actions_inputs: (action.inputs ?? []) as unknown as Array<Record<string, unknown>>,
+      actions_outputs: (action.outputs ?? []) as unknown as Array<Record<string, unknown>>,
+      actions_skill_xp: (action.skillXp ?? []) as unknown as Array<Record<string, unknown>>,
+      cycle_steps: (steps ?? []) as unknown as Array<Record<string, unknown>>,
+    };
+    const target = collections[effect.targetType].find(
+      (candidate) => candidate.id === effect.targetId,
+    );
+    if (!target) {
+      throw new BadRequestException(
+        `Modifier effect ${effect.id} targets an entity outside its variant`,
+      );
+    }
+    if (
+      effect.targetType === 'cycle_steps' &&
+      effect.targetProperty === 'durationTicks' &&
+      target.actionsMade != null
+    ) {
+      throw new BadRequestException(
+        `Modifier effect ${effect.id} cannot change durationTicks on an action step`,
+      );
+    }
+    if (
+      effect.targetType === 'cycle_steps' &&
+      effect.targetProperty === 'actionsMade' &&
+      target.actionsMade == null
+    ) {
+      throw new BadRequestException(
+        `Modifier effect ${effect.id} cannot change actionsMade on a timed step`,
+      );
+    }
+    target[effect.targetProperty] = this.applyModifierOperation(
+      target[effect.targetProperty],
+      effect,
+      modifier,
+      selectionValue,
+    );
+  }
+
+  private validateResolvedDynamicConfiguration(
+    action: VariantAction,
+    steps: VariantCycle['steps'],
+  ): void {
+    if (!Number.isInteger(action.rollIntervalTicks) || action.rollIntervalTicks <= 0) {
+      throw new BadRequestException('Resolved rollIntervalTicks must be a positive integer');
+    }
+    if (
+      !Number.isFinite(Number(action.baseSuccessChance)) ||
+      Number(action.baseSuccessChance) < 0 ||
+      Number(action.baseSuccessChance) > 1
+    ) {
+      throw new BadRequestException('Resolved baseSuccessChance must be between 0 and 1');
+    }
+    for (const item of [...(action.inputs ?? []), ...(action.outputs ?? [])]) {
+      if (!Number.isFinite(Number(item.quantity)) || Number(item.quantity) < 0) {
+        throw new BadRequestException('Resolved action item quantities must be non-negative');
+      }
+    }
+    for (const xp of action.skillXp ?? []) {
+      if (!Number.isFinite(Number(xp.experience)) || Number(xp.experience) < 0) {
+        throw new BadRequestException('Resolved action experience must be non-negative');
+      }
+    }
+    for (const step of steps ?? []) {
+      if (!Number.isInteger(step.clicksMade) || step.clicksMade < 0) {
+        throw new BadRequestException('Resolved clicksMade must be a non-negative integer');
+      }
+      if (step.actionsMade == null) {
+        if (
+          typeof step.durationTicks !== 'number' ||
+          !Number.isInteger(step.durationTicks) ||
+          step.durationTicks < 0
+        ) {
+          throw new BadRequestException('Resolved durationTicks must be a non-negative integer');
+        }
+      } else if (!Number.isInteger(step.actionsMade) || step.actionsMade <= 0) {
+        throw new BadRequestException('Resolved actionsMade must be a positive integer');
+      }
+    }
+  }
+
+  private applySelectedModifiers(
+    method: Method,
+    selections: VariantModifierSelectionDto[] | undefined,
+  ): { method: Method; selectedVariantIds: Set<string> } {
+    if (!selections?.length) return { method, selectedVariantIds: new Set() };
+    const selectionByVariant = new Map<string, VariantModifierSelectionDto>();
+    for (const selection of selections) {
+      if (selectionByVariant.has(selection.variant_id)) {
+        throw new BadRequestException('modifiers must contain each variant_id at most once');
+      }
+      selectionByVariant.set(selection.variant_id, selection);
+    }
+
+    const variants = method.variants.map((variant) => {
+      const selection = selectionByVariant.get(variant.id);
+      if (!selection) return variant;
+      if (
+        variant.calculationMode !== CalculationMode.DYNAMIC ||
+        !variant.dynamicAction ||
+        !variant.dynamicCycle
+      ) {
+        throw new BadRequestException(`Variant ${variant.id} does not support modifiers`);
+      }
+      const action = {
+        ...variant.dynamicAction,
+        inputs: (variant.dynamicAction.inputs ?? []).map((input) => ({ ...input })),
+        outputs: (variant.dynamicAction.outputs ?? []).map((output) => ({ ...output })),
+        skillXp: (variant.dynamicAction.skillXp ?? []).map((xp) => ({ ...xp })),
+      } as VariantAction;
+      const steps = (variant.dynamicCycle.steps ?? []).map((step) => ({ ...step }));
+      const selectedEffects: Array<{ modifier: Modifier; effect: ModifierEffect; value: unknown }> =
+        [];
+      const locationSelections = selection.modifiers.filter((entry) => entry.type === 'location');
+      if (locationSelections.length > 1)
+        throw new BadRequestException('Only one location modifier can be selected');
+      const usedSelections = new Set<string>();
+      for (const entry of selection.modifiers) {
+        if (entry.type === 'skill_level') {
+          if (
+            typeof entry.skill !== 'string' ||
+            !Number.isInteger(entry.value) ||
+            (entry.value as number) < 1 ||
+            (entry.value as number) > 99
+          ) {
+            throw new BadRequestException(
+              'skill_level modifiers require skill and an integer value between 1 and 99',
+            );
+          }
+        } else if (typeof entry.value !== 'string' || entry.value.trim().length === 0) {
+          throw new BadRequestException(
+            `${entry.type} modifiers require the modifier name as value`,
+          );
+        }
+        const modifier = (variant.modifiers ?? []).find((candidate) =>
+          entry.type === 'skill_level'
+            ? candidate.type === entry.type && candidate.skill?.key.toLowerCase() === entry.skill
+            : candidate.type === entry.type &&
+              candidate.name.toLowerCase() === (entry.value as string).trim().toLowerCase(),
+        );
+        if (!modifier)
+          throw new BadRequestException(
+            `Selected ${entry.type} modifier does not exist on variant ${variant.id}`,
+          );
+        if (usedSelections.has(modifier.id))
+          throw new BadRequestException('A modifier cannot be selected more than once');
+        usedSelections.add(modifier.id);
+        for (const effect of modifier.effects ?? [])
+          selectedEffects.push({ modifier, effect, value: entry.value });
+      }
+      selectedEffects.sort(
+        (left, right) =>
+          left.effect.priority - right.effect.priority ||
+          left.effect.id.localeCompare(right.effect.id),
+      );
+      for (const selected of selectedEffects) {
+        this.applyEffectToDynamicConfiguration(
+          action,
+          steps,
+          selected.modifier,
+          selected.effect,
+          selected.value,
+        );
+      }
+      this.validateResolvedDynamicConfiguration(action, steps);
+      return {
+        ...variant,
+        dynamicAction: action,
+        dynamicCycle: { ...variant.dynamicCycle, steps },
+      } as MethodVariant;
+    });
+    for (const id of selectionByVariant.keys()) {
+      if (!method.variants.some((variant) => variant.id === id)) {
+        throw new BadRequestException(`Variant ${id} does not belong to this method`);
+      }
+    }
+    return {
+      method: { ...method, variants } as Method,
+      selectedVariantIds: new Set(selectionByVariant.keys()),
+    };
+  }
+
+  private calculateCurrentProfit(
+    variant: { inputs: VariantIoQuantity[]; outputs: VariantIoQuantity[] },
+    pricesByItem: Record<number, ItemPrice>,
+  ): Profit {
+    const total = (items: VariantIoQuantity[], priceField: 'high' | 'low') =>
+      items.reduce((sum, item) => {
+        const price = pricesByItem[item.id];
+        return sum + (price ? (priceField === 'high' ? price.high : price.low) * item.quantity : 0);
+      }, 0);
+    return {
+      low: total(variant.outputs, 'low') - total(variant.inputs, 'high'),
+      high: total(variant.outputs, 'high') - total(variant.inputs, 'low'),
+    };
+  }
+
   async findMethodDetailsWithProfit(
     id: string,
     userInfo?: UserInfo,
     likedByUserId?: string,
+    modifierSelections?: VariantModifierSelectionDto[],
   ): Promise<MethodDetailsWithProfit> {
     const perfLogsEnabled = this.isMethodDetailsPerfLogEnabled();
     const scope = `findMethodDetailsWithProfit id=${id}`;
@@ -3826,14 +4747,18 @@ export class MethodsService implements OnModuleDestroy {
     const methodEntity = await this.timeMethodDetailsStep(perfLogsEnabled, scope, 'findOne', () =>
       this.methodRepo.findOne({
         where: { id },
-        relations: ['variants', 'variants.ioItems', 'createdByUser'],
+        ...DYNAMIC_VARIANT_DETAIL_LOAD_OPTIONS,
       }),
     );
     if (!methodEntity) {
       throw new NotFoundException(`Method ${id} not found`);
     }
 
-    const methodDto = this.toDto(methodEntity);
+    const { method: resolvedMethodEntity, selectedVariantIds } = this.applySelectedModifiers(
+      methodEntity,
+      modifierSelections,
+    );
+    const methodDto = this.toDto(resolvedMethodEntity);
     const itemIds = this.collectItemIdsFromVariants(methodDto.variants);
     const variantIds = methodDto.variants.map((variant) => variant.id);
     const [allProfits, pricesByItem, volumes24hByItem, itemMetadataById, safety24hByVariantId] =
@@ -3877,7 +4802,9 @@ export class MethodsService implements OnModuleDestroy {
           methodDto.variants.map(async (variant) => {
             // Single-variant methods reuse the variant id as the profit lookup key.
             const profitKey = variant.id;
-            const profit = allProfits[profitKey] ?? { low: 0, high: 0 };
+            const profit = selectedVariantIds.has(variant.id)
+              ? this.calculateCurrentProfit(variant, pricesByItem)
+              : (allProfits[profitKey] ?? { low: 0, high: 0 });
             const marketImpact = this.calculateVariantMarketImpact(
               variant,
               pricesByItem,

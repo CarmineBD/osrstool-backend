@@ -29,6 +29,7 @@ import type { Request } from 'express';
 import { MethodsService } from './methods.service';
 import {
   CreateMethodDto,
+  ModifierContextDto,
   PlayerContextDto,
   UpdateMethodDto,
   UpdateMethodBasicDto,
@@ -121,6 +122,9 @@ const ROADMAP_EXAMPLE = {
       currentExperience: 0,
       targetLevel: 99,
       targetExperience: 13034431,
+      experienceRemaining: 13034431,
+      goalReached: false,
+      message: null,
       totalHours: 42.5,
       averageAfkPercent: 76.2,
       totalProfit: {
@@ -361,7 +365,7 @@ export class MethodsController {
   @ApiOperation({
     summary: 'Get skill summaries',
     description:
-      'Returns bestProfit, bestAfk and bestXp methods per skill. An optional player context can be sent in the request body; enabled requires super_admin.',
+      'Returns bestProfit, bestAfk, bestXp, and the total number of enabled official variants per skill. An optional player context can be sent in the request body; enabled requires super_admin.',
   })
   @ApiBody({ type: PlayerContextDto, required: false })
   @ApiQuery({
@@ -378,6 +382,7 @@ export class MethodsController {
             bestProfit: METHOD_EXAMPLE,
             bestAfk: METHOD_EXAMPLE,
             bestXp: METHOD_EXAMPLE,
+            officialVariantCount: 12,
           },
         },
         meta: { computedAt: 1771459200 },
@@ -390,9 +395,11 @@ export class MethodsController {
     @Body() context: PlayerContextDto = {},
     @Req() req?: Request,
   ): Promise<unknown> {
-    const disallowedQueryParams = Object.keys(query ?? {}).filter((key) => key !== 'enabled');
+    const disallowedQueryParams = Object.keys(query ?? {}).filter(
+      (key) => key !== 'enabled' && key !== 'market',
+    );
     if (disallowedQueryParams.length > 0) {
-      throw new BadRequestException('Only enabled query parameters are allowed');
+      throw new BadRequestException('Only enabled and market query parameters are allowed');
     }
 
     return this.svc.skillsSummaryWithProfitResponse(
@@ -472,13 +479,14 @@ export class MethodsController {
       'show_only_free_to_play',
       'ignoredTags',
       'enabled',
+      'market',
     ]);
     const disallowedQueryParams = Object.keys(query ?? {}).filter(
       (key) => !allowedQueryParams.has(key),
     );
     if (disallowedQueryParams.length > 0) {
       throw new BadRequestException(
-        'Only skill, strategy, target_level, show_only_free_to_play, ignoredTags and enabled query parameters are allowed',
+        'Only skill, strategy, target_level, show_only_free_to_play, ignoredTags, enabled and market query parameters are allowed',
       );
     }
 
@@ -745,6 +753,29 @@ export class MethodsController {
     @Req() req?: Request,
   ): Promise<unknown> {
     return this.svc.methodDetailsWithProfitResponse(id, context.player, req?.headers.authorization);
+  }
+
+  @Post(':id/modifiers')
+  @HttpCode(HttpStatus.OK)
+  @UseGuards(SupabaseAuthGuard, TermsAcceptanceGuard, CompleteProfileGuard)
+  @ApiBearerAuth()
+  @ApiOperation({
+    summary: 'Get method detail with selected dynamic modifiers',
+    description: 'Requires an authenticated, complete account with accepted terms.',
+  })
+  @ApiBody({ type: ModifierContextDto })
+  @ApiUnauthorizedResponse({ description: 'Missing, invalid, or expired bearer token' })
+  async findMethodDetailsWithModifiers(
+    @Param('id') id: string,
+    @Body() context: ModifierContextDto,
+    @Req() req: Request,
+  ): Promise<unknown> {
+    return this.svc.methodDetailsWithProfitResponse(
+      id,
+      context.player,
+      req.headers.authorization,
+      context.modifiers,
+    );
   }
 
   @Patch(':id')

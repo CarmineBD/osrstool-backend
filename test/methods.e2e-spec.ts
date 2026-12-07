@@ -15,6 +15,7 @@ import { createTestApp } from './utils/create-test-app';
 import { buildItemFixture, buildMethodFixture } from '../src/testing/fixtures';
 import { Item } from '../src/items/entities/item.entity';
 import { Method } from '../src/methods/entities/method.entity';
+import { METHODS_PROFITS_HASH_KEY } from '../src/methods/profit-cache.constants';
 import { MethodVariant } from '../src/methods/entities/variant.entity';
 import { VariantIoItem } from '../src/methods/entities/io-item.entity';
 import { VariantHistory } from '../src/methods/entities/variant-history.entity';
@@ -23,6 +24,10 @@ import { createPgMemAdapter } from './utils/pg-mem';
 import { User } from '../src/auth/entities/user.entity';
 import { IconSource } from '../src/icons/icon-source.enum';
 import { GameIcon } from '../src/icons/entities/game-icon.entity';
+import { Skill } from '../src/catalogs/entities/skill.entity';
+import { CalculationMode } from '../src/methods/calculation-mode.enum';
+import { ActionCondition } from '../src/methods/action-condition.enum';
+import { Modifier } from '../src/methods/entities/modifier.entity';
 
 jest.mock('pg', () => createPgMemAdapter());
 
@@ -112,7 +117,7 @@ describe('Methods (e2e)', () => {
     profits: Record<string, Record<string, { low: number; high: number }>>,
   ) => {
     redisCall.mockImplementation((command: string, key: string, field?: string) => {
-      if (command === 'HGETALL' && key === 'methods:profits') {
+      if (command === 'HGETALL' && key === METHODS_PROFITS_HASH_KEY) {
         return Promise.resolve(
           Object.fromEntries(
             Object.entries(profits).map(([methodId, methodProfits]) => [
@@ -123,7 +128,7 @@ describe('Methods (e2e)', () => {
         );
       }
 
-      if (command === 'HGET' && key === 'methods:profits' && field) {
+      if (command === 'HGET' && key === METHODS_PROFITS_HASH_KEY && field) {
         return Promise.resolve(JSON.stringify(profits[field] ?? {}));
       }
 
@@ -153,6 +158,7 @@ describe('Methods (e2e)', () => {
     await dataSource.query('DELETE FROM "money_making_methods"');
     await dataSource.query('DELETE FROM "icons"');
     await dataSource.query('DELETE FROM "users"');
+    await dataSource.query('DELETE FROM "skills"');
     await dataSource.query('DELETE FROM "items"');
     await dataSource.getRepository(User).save({
       id: TEST_AUTH_USER_ID,
@@ -941,6 +947,795 @@ describe('Methods (e2e)', () => {
       id: createdBody.data.variants[0].id,
       icon_id: 4152,
     });
+  });
+
+  it('creates dynamic variants and returns their hourly calculations in detail and list responses', async () => {
+    await seedItems(100, 200, 4151, 4152);
+    await dataSource.getRepository(Skill).save({ id: 1, name: 'Cooking', key: 'cooking' });
+
+    const payload = {
+      name: 'Dynamic cooking method',
+      icon_id: 4151,
+      iconSource: IconSource.ITEM,
+      description: 'A method calculated from a repeatable action cycle.',
+      category: 'Skilling',
+      enabled: true,
+      variants: [
+        {
+          label: 'Dynamic cycle',
+          icon_id: 4152,
+          iconSource: IconSource.ITEM,
+          calculationMode: CalculationMode.DYNAMIC,
+          dynamicAction: {
+            name: 'Cook karambwan',
+            rollIntervalTicks: 4,
+            inputs: [{ id: 100, quantity: 0.5 }],
+            outputs: [{ id: 200, quantity: 1.25 }],
+            xpGained: [{ skillId: 1, experience: 10 }],
+          },
+          cycleSteps: [
+            {
+              name: 'Wait for bank',
+              stepOrderPosition: 1,
+              durationTicks: 2,
+              clicksMade: 1,
+              isAfk: true,
+            },
+            {
+              name: 'Cook karambwan',
+              stepOrderPosition: 2,
+              actionsMade: 3,
+              clicksMade: 2,
+              isAfk: false,
+            },
+          ],
+        },
+      ],
+    };
+
+    const server = app.getHttpServer() as unknown as Server;
+    const createResponse = await request(server).post('/methods/create').send(payload).expect(201);
+    const created = createResponse.body as {
+      data: { id: string; variants: Array<{ id: string }> };
+    };
+
+    mockRedisProfits({
+      [created.data.id]: {
+        [created.data.variants[0].id]: { low: 100, high: 200 },
+      },
+    });
+
+    const detailResponse = await request(server)
+      .post(`/methods/${created.data.id}`)
+      .send({})
+      .expect(200);
+    const detail = detailResponse.body as {
+      data: {
+        method: {
+          variants: Array<Record<string, unknown>>;
+        };
+      };
+    };
+
+    expect(detail.data.method.variants[0]).toMatchObject({
+      calculationMode: CalculationMode.DYNAMIC,
+      actionsPerHour: 1285,
+      xpHour: [{ skill: 'cooking', experience: 12857 }],
+      inputs: [{ id: 100, quantity: 642.86 }],
+      outputs: [{ id: 200, quantity: 1607.14 }],
+      clickIntensity: 1285,
+      afkiness: 14,
+      cycleTotalDurationTicks: 14,
+      cyclesPerHour: 428.6,
+      action: {
+        name: 'Cook karambwan',
+        rollIntervalTicks: 4,
+        xpGained: [{ skillId: 1, skill: 'cooking', experience: 10 }],
+        inputs: [{ id: 100, quantity: 0.5 }],
+        outputs: [{ id: 200, quantity: 1.25 }],
+      },
+      cycleSteps: [
+        {
+          name: 'Wait for bank',
+          stepOrderPosition: 1,
+          durationTicks: 2,
+          clicksMade: 1,
+          isAfk: true,
+          actionsMade: null,
+        },
+        {
+          stepOrderPosition: 2,
+          durationTicks: 12,
+          clicksMade: 2,
+          isAfk: false,
+          actionsMade: 3,
+        },
+      ],
+    });
+    expect(detail.data.method.variants[0]).not.toHaveProperty('actionType');
+
+    const listResponse = await request(server).post('/methods/search').send({}).expect(200);
+    const listedVariant = (
+      listResponse.body as {
+        data: { methods: Array<{ variants: Array<Record<string, unknown>> }> };
+      }
+    ).data.methods[0].variants[0];
+    expect(listedVariant).toMatchObject({
+      calculationMode: CalculationMode.DYNAMIC,
+      actionsPerHour: 1285,
+      xpHour: [{ skill: 'cooking', experience: 12857 }],
+      clickIntensity: 1285,
+      afkiness: 14,
+    });
+
+    const updateResponse = await request(server)
+      .put(`/methods/variant/${created.data.variants[0].id}`)
+      .send({
+        calculationMode: CalculationMode.DYNAMIC,
+        dynamicAction: {
+          name: 'Cook karambwan faster',
+          rollIntervalTicks: 5,
+          inputs: [{ id: 100, quantity: 1 }],
+          outputs: [{ id: 200, quantity: 2 }],
+          xpGained: [{ skillId: 1, experience: 5 }],
+        },
+        cycleSteps: [
+          {
+            name: 'Cook karambwan',
+            stepOrderPosition: 1,
+            actionsMade: 2,
+            clicksMade: 1,
+            isAfk: false,
+          },
+        ],
+      })
+      .expect(200);
+    const updated = updateResponse.body as {
+      data: { variants: Array<Record<string, unknown>> };
+    };
+    expect(updated.data.variants[0]).toMatchObject({
+      calculationMode: CalculationMode.DYNAMIC,
+      actionsPerHour: 1200,
+      xpHour: [{ skill: 'cooking', experience: 6000 }],
+      inputs: [{ id: 100, quantity: 1200 }],
+      outputs: [{ id: 200, quantity: 2400 }],
+      clickIntensity: 600,
+      afkiness: 0,
+      cycleTotalDurationTicks: 10,
+      cyclesPerHour: 600,
+      action: { name: 'Cook karambwan faster', rollIntervalTicks: 5 },
+    });
+
+    const methodUpdateResponse = await request(server)
+      .put(`/methods/${created.data.id}`)
+      .send({
+        variants: [
+          {
+            id: created.data.variants[0].id,
+            calculationMode: CalculationMode.DYNAMIC,
+            dynamicAction: {
+              name: 'Cook karambwan latest',
+              rollIntervalTicks: 6,
+              inputs: [{ id: 100, quantity: 1 }],
+              outputs: [{ id: 200, quantity: 1.5 }],
+              xpGained: [{ skillId: 1, experience: 3 }],
+            },
+            cycleSteps: [
+              {
+                name: 'Cook karambwan',
+                stepOrderPosition: 1,
+                actionsMade: 1,
+                clicksMade: 1,
+                isAfk: false,
+              },
+            ],
+          },
+        ],
+      })
+      .expect(200);
+    const methodUpdated = methodUpdateResponse.body as {
+      data: { variants: Array<Record<string, unknown>> };
+    };
+    expect(methodUpdated.data.variants[0]).toMatchObject({
+      calculationMode: CalculationMode.DYNAMIC,
+      actionsPerHour: 1000,
+      xpHour: [{ skill: 'cooking', experience: 3000 }],
+      inputs: [{ id: 100, quantity: 1000 }],
+      outputs: [{ id: 200, quantity: 1500 }],
+      clickIntensity: 1000,
+      afkiness: 0,
+      cycleTotalDurationTicks: 6,
+      cyclesPerHour: 1000,
+      action: { name: 'Cook karambwan latest', rollIntervalTicks: 6 },
+    });
+  });
+
+  it('persists a location modifier with its dynamic variant', async () => {
+    await seedItems(4151, 4152);
+
+    const cycleStepId = 'b42fd577-078c-46aa-a66a-c462afb35511';
+    const server = app.getHttpServer() as unknown as Server;
+    const createResponse = await request(server)
+      .post('/methods/create')
+      .send({
+        name: 'Location modifier method',
+        icon_id: 4151,
+        iconSource: IconSource.ITEM,
+        description: '',
+        category: 'Skilling',
+        enabled: true,
+        variants: [
+          {
+            label: 'Location modifier variant',
+            icon_id: 4152,
+            iconSource: IconSource.ITEM,
+            calculationMode: CalculationMode.DYNAMIC,
+            dynamicAction: {
+              name: 'Action',
+              rollIntervalTicks: 4,
+            },
+            cycleSteps: [
+              {
+                targetId: cycleStepId,
+                name: 'Wait',
+                stepOrderPosition: 1,
+                durationTicks: 4,
+                clicksMade: 0,
+                isAfk: false,
+              },
+              {
+                targetId: 'deb5c30f-8d24-41e2-9339-0b9b05b88c76',
+                name: 'Act',
+                stepOrderPosition: 2,
+                actionsMade: 1,
+                clicksMade: 1,
+                isAfk: false,
+              },
+            ],
+            modifiers: [
+              {
+                name: 'Myths guild',
+                type: 'location',
+                effects: [
+                  {
+                    target_type: 'cycle_steps',
+                    target_id: cycleStepId,
+                    target_property: 'durationTicks',
+                    operation: 'set',
+                    value_type: 'constant',
+                    value: 0,
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      })
+      .expect(201);
+    const created = createResponse.body as {
+      data: { variants: Array<{ id: string }> };
+    };
+
+    const modifier = await dataSource.getRepository(Modifier).findOne({
+      where: { name: 'Myths guild' },
+      relations: ['variant', 'effects'],
+    });
+
+    expect(modifier).toMatchObject({
+      variantId: created.data.variants[0].id,
+      name: 'Myths guild',
+      type: 'location',
+      skillId: null,
+      effects: [
+        expect.objectContaining({
+          targetId: cycleStepId,
+          targetProperty: 'durationTicks',
+        }),
+      ],
+    });
+  });
+
+  it('persists a location modifier when updating an existing dynamic variant', async () => {
+    await seedItems(4151, 4152);
+
+    const cycleStepId = 'aed1284d-c2e8-4af2-9297-2e85ac988946';
+    const server = app.getHttpServer() as unknown as Server;
+    const createResponse = await request(server)
+      .post('/methods/create')
+      .send({
+        name: 'Update location modifier method',
+        icon_id: 4151,
+        iconSource: IconSource.ITEM,
+        description: '',
+        category: 'Skilling',
+        enabled: true,
+        variants: [
+          {
+            label: 'Update location modifier variant',
+            icon_id: 4152,
+            iconSource: IconSource.ITEM,
+            calculationMode: CalculationMode.DYNAMIC,
+            dynamicAction: { name: 'Action', rollIntervalTicks: 4 },
+            cycleSteps: [
+              {
+                targetId: cycleStepId,
+                name: 'Wait',
+                stepOrderPosition: 1,
+                durationTicks: 4,
+                clicksMade: 0,
+                isAfk: false,
+              },
+              {
+                targetId: '0b06ed4a-561d-4ad8-a63b-dfde03ab66d4',
+                name: 'Act',
+                stepOrderPosition: 2,
+                actionsMade: 1,
+                clicksMade: 1,
+                isAfk: false,
+              },
+            ],
+          },
+        ],
+      })
+      .expect(201);
+    const created = createResponse.body as {
+      data: { id: string; variants: Array<{ id: string }> };
+    };
+
+    await request(server)
+      .put(`/methods/${created.data.id}`)
+      .send({
+        variants: [
+          {
+            id: created.data.variants[0].id,
+            label: 'Update location modifier variant',
+            icon_id: 4152,
+            iconSource: IconSource.ITEM,
+            calculationMode: CalculationMode.DYNAMIC,
+            dynamicAction: { name: 'Action', rollIntervalTicks: 4 },
+            cycleSteps: [
+              {
+                targetId: cycleStepId,
+                name: 'Wait',
+                stepOrderPosition: 1,
+                durationTicks: 4,
+                clicksMade: 0,
+                isAfk: false,
+              },
+              {
+                targetId: '0b06ed4a-561d-4ad8-a63b-dfde03ab66d4',
+                name: 'Act',
+                stepOrderPosition: 2,
+                actionsMade: 1,
+                clicksMade: 1,
+                isAfk: false,
+              },
+            ],
+            modifiers: [
+              {
+                name: 'Mythis guild',
+                type: 'location',
+                effects: [
+                  {
+                    target_type: 'cycle_steps',
+                    target_id: cycleStepId,
+                    target_property: 'durationTicks',
+                    operation: 'set',
+                    value_type: 'constant',
+                    value: 0,
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      })
+      .expect(200);
+
+    await expect(
+      dataSource.getRepository(Modifier).findOneBy({ name: 'Mythis guild' }),
+    ).resolves.toMatchObject({
+      variantId: created.data.variants[0].id,
+      type: 'location',
+      skillId: null,
+    });
+  });
+
+  it('rejects an update that removes a target referenced by retained modifiers', async () => {
+    await seedItems(4151, 4152);
+
+    const actionId = 'c4475263-21df-432f-8716-3fea090fce8a';
+    const server = app.getHttpServer() as unknown as Server;
+    const createResponse = await request(server)
+      .post('/methods/create')
+      .send({
+        name: 'Retained modifier target validation',
+        icon_id: 4151,
+        iconSource: IconSource.ITEM,
+        description: '',
+        category: 'Skilling',
+        enabled: true,
+        variants: [
+          {
+            label: 'Retained modifier target validation variant',
+            icon_id: 4152,
+            iconSource: IconSource.ITEM,
+            calculationMode: CalculationMode.DYNAMIC,
+            dynamicAction: { id: actionId, name: 'Action', rollIntervalTicks: 4 },
+            cycleSteps: [
+              {
+                targetId: '7652da5a-6f45-4e9c-a11f-87939318c60a',
+                name: 'Act',
+                stepOrderPosition: 1,
+                actionsMade: 1,
+                clicksMade: 1,
+                isAfk: false,
+              },
+            ],
+            modifiers: [
+              {
+                name: 'Myths guild',
+                type: 'location',
+                effects: [
+                  {
+                    target_type: 'actions',
+                    target_id: actionId,
+                    target_property: 'baseSuccessChance',
+                    operation: 'set',
+                    value_type: 'constant',
+                    value: 0.5,
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      })
+      .expect(201);
+    const created = createResponse.body as {
+      data: { id: string; variants: Array<{ id: string }> };
+    };
+
+    const response = await request(server)
+      .put(`/methods/${created.data.id}`)
+      .send({
+        variants: [
+          {
+            id: created.data.variants[0].id,
+            label: 'Retained modifier target validation variant',
+            icon_id: 4152,
+            iconSource: IconSource.ITEM,
+            calculationMode: CalculationMode.DYNAMIC,
+            dynamicAction: {
+              id: 'b30f4455-8bcf-4a33-a536-3a20842c502b',
+              name: 'Replacement action',
+              rollIntervalTicks: 4,
+            },
+            cycleSteps: [
+              {
+                targetId: '9b0c8100-63f6-4f5e-9e3e-8660636cda03',
+                name: 'Replacement act',
+                stepOrderPosition: 1,
+                actionsMade: 1,
+                clicksMade: 1,
+                isAfk: false,
+              },
+            ],
+          },
+        ],
+      })
+      .expect(400);
+
+    expect(String((response.body as { message?: unknown }).message)).toContain(
+      'Retained modifier effect',
+    );
+  });
+
+  it('rejects dynamic target IDs owned by another variant', async () => {
+    await seedItems(4151, 4152);
+
+    const actionId = '21861d9e-a3dc-4902-846c-f7ebd7af4d37';
+    const dynamicVariant = (label: string, stepId: string) => ({
+      label,
+      icon_id: 4152,
+      iconSource: IconSource.ITEM,
+      calculationMode: CalculationMode.DYNAMIC,
+      dynamicAction: { id: actionId, name: `${label} action`, rollIntervalTicks: 4 },
+      cycleSteps: [
+        {
+          targetId: stepId,
+          name: `${label} action`,
+          stepOrderPosition: 1,
+          actionsMade: 1,
+          clicksMade: 1,
+          isAfk: false,
+        },
+      ],
+    });
+    const server = app.getHttpServer() as unknown as Server;
+    const response = await request(server)
+      .post('/methods/create')
+      .send({
+        name: 'Cross-variant dynamic target',
+        icon_id: 4151,
+        iconSource: IconSource.ITEM,
+        description: '',
+        category: 'Skilling',
+        enabled: true,
+        variants: [
+          dynamicVariant('First', 'ff654c7b-7b78-46a7-b18a-fc2918ec3286'),
+          dynamicVariant('Second', '24f8efbe-7e1d-40e3-8fc7-e2a0781d10cc'),
+        ],
+      })
+      .expect(400);
+
+    expect(String((response.body as { message?: unknown }).message)).toContain(
+      'actions target IDs must belong to the dynamic variant being saved',
+    );
+  });
+
+  it('removes a dynamic variant and its cycle steps during a method update', async () => {
+    await seedItems(100, 200, 4151, 4152);
+
+    const dynamicVariant = (label: string) => ({
+      label,
+      icon_id: 4152,
+      iconSource: IconSource.ITEM,
+      calculationMode: CalculationMode.DYNAMIC,
+      dynamicAction: {
+        name: `${label} action`,
+        rollIntervalTicks: 4,
+        inputs: [{ id: 100, quantity: 1 }],
+        outputs: [{ id: 200, quantity: 1 }],
+      },
+      cycleSteps: [
+        {
+          name: `${label} step`,
+          stepOrderPosition: 1,
+          actionsMade: 1,
+          clicksMade: 1,
+          isAfk: false,
+        },
+      ],
+    });
+    const server = app.getHttpServer() as unknown as Server;
+    const createResponse = await request(server)
+      .post('/methods/create')
+      .send({
+        name: 'Remove dynamic variant',
+        icon_id: 4151,
+        iconSource: IconSource.ITEM,
+        description: '',
+        category: 'Skilling',
+        enabled: true,
+        variants: [dynamicVariant('Keep'), dynamicVariant('Remove')],
+      })
+      .expect(201);
+    const created = createResponse.body as {
+      data: { id: string; variants: Array<{ id: string; label: string }> };
+    };
+    const retained = created.data.variants.find((variant) => variant.label === 'Keep');
+
+    expect(retained).toBeDefined();
+
+    const updateResponse = await request(server)
+      .put(`/methods/${created.data.id}`)
+      .send({
+        variants: [
+          {
+            id: retained!.id,
+            ...dynamicVariant('Keep'),
+          },
+        ],
+      })
+      .expect(200);
+
+    const updated = updateResponse.body as {
+      data: { variants: Array<{ id: string; label: string }> };
+    };
+    expect(updated.data.variants).toEqual([
+      expect.objectContaining({ id: retained!.id, label: 'Keep' }),
+    ]);
+  });
+
+  it('rejects fixed hourly values in a dynamic variant payload', async () => {
+    await seedItems(4151, 4152);
+
+    const server = app.getHttpServer() as unknown as Server;
+    const response = await request(server)
+      .post('/methods/create')
+      .send({
+        name: 'Invalid dynamic method',
+        icon_id: 4151,
+        iconSource: IconSource.ITEM,
+        category: 'Skilling',
+        variants: [
+          {
+            label: 'Invalid dynamic variant',
+            icon_id: 4152,
+            iconSource: IconSource.ITEM,
+            calculationMode: CalculationMode.DYNAMIC,
+            actionsPerHour: 100,
+            dynamicAction: { name: 'Action', rollIntervalTicks: 4 },
+            cycleSteps: [
+              {
+                name: 'Wait',
+                stepOrderPosition: 1,
+                durationTicks: 4,
+                clicksMade: 0,
+                isAfk: false,
+              },
+            ],
+          },
+        ],
+      })
+      .expect(400);
+
+    const body = response.body as { message?: unknown };
+    expect(String(body.message)).toContain('actionsPerHour');
+  });
+
+  it('accepts a dynamic action with a success-only condition', async () => {
+    await seedItems(100, 4151, 4152);
+
+    const server = app.getHttpServer() as unknown as Server;
+    const response = await request(server)
+      .post('/methods/create')
+      .send({
+        name: 'Success-only conditional dynamic method',
+        icon_id: 4151,
+        iconSource: IconSource.ITEM,
+        category: 'Skilling',
+        variants: [
+          {
+            label: 'Success-only condition',
+            icon_id: 4152,
+            iconSource: IconSource.ITEM,
+            calculationMode: CalculationMode.DYNAMIC,
+            dynamicAction: {
+              name: 'Action',
+              rollIntervalTicks: 4,
+              inputs: [{ id: 100, quantity: 1, condition: ActionCondition.SUCCESS }],
+            },
+            cycleSteps: [
+              {
+                name: 'Action',
+                stepOrderPosition: 1,
+                actionsMade: 1,
+                clicksMade: 1,
+                isAfk: false,
+              },
+            ],
+          },
+        ],
+      })
+      .expect(201);
+
+    const body = response.body as {
+      data: { variants: Array<{ action?: { inputs?: unknown[] } }> };
+    };
+    expect(body.data.variants[0]?.action?.inputs).toEqual([
+      expect.objectContaining({ id: 100, condition: ActionCondition.SUCCESS }),
+    ]);
+  });
+
+  it('rejects a dynamic action that combines always and failure conditions', async () => {
+    await seedItems(100, 200, 4151, 4152);
+
+    const server = app.getHttpServer() as unknown as Server;
+    const response = await request(server)
+      .post('/methods/create')
+      .send({
+        name: 'Mixed conditional dynamic method',
+        icon_id: 4151,
+        iconSource: IconSource.ITEM,
+        category: 'Skilling',
+        variants: [
+          {
+            label: 'Mixed conditions',
+            icon_id: 4152,
+            iconSource: IconSource.ITEM,
+            calculationMode: CalculationMode.DYNAMIC,
+            dynamicAction: {
+              name: 'Action',
+              rollIntervalTicks: 4,
+              inputs: [
+                { id: 100, quantity: 1, condition: ActionCondition.ALWAYS },
+                { id: 200, quantity: 1, condition: ActionCondition.FAILURE },
+              ],
+            },
+            cycleSteps: [
+              {
+                name: 'Action',
+                stepOrderPosition: 1,
+                actionsMade: 1,
+                clicksMade: 1,
+                isAfk: false,
+              },
+            ],
+          },
+        ],
+      })
+      .expect(400);
+
+    const body = response.body as { message?: unknown };
+    expect(String(body.message)).toContain(
+      'dynamicAction.inputs must not combine "always" with "success" or "failure"',
+    );
+  });
+
+  it('rejects a dynamic cycle with no action-generating step', async () => {
+    await seedItems(4151, 4152);
+
+    const server = app.getHttpServer() as unknown as Server;
+    const response = await request(server)
+      .post('/methods/create')
+      .send({
+        name: 'Dynamic method without actions',
+        icon_id: 4151,
+        iconSource: IconSource.ITEM,
+        category: 'Skilling',
+        variants: [
+          {
+            label: 'Waiting only',
+            icon_id: 4152,
+            iconSource: IconSource.ITEM,
+            calculationMode: CalculationMode.DYNAMIC,
+            dynamicAction: { name: 'Action', rollIntervalTicks: 4 },
+            cycleSteps: [
+              {
+                name: 'Wait',
+                stepOrderPosition: 1,
+                durationTicks: 4,
+                clicksMade: 0,
+                isAfk: false,
+              },
+            ],
+          },
+        ],
+      })
+      .expect(400);
+
+    const body = response.body as { message?: unknown };
+    expect(String(body.message)).toContain(
+      'Dynamic cycle must include at least one step that generates actions',
+    );
+  });
+
+  it('rejects dynamic cycle steps whose order starts at zero', async () => {
+    await seedItems(4151, 4152);
+
+    const server = app.getHttpServer() as unknown as Server;
+    const response = await request(server)
+      .post('/methods/create')
+      .send({
+        name: 'Invalid dynamic step order',
+        icon_id: 4151,
+        iconSource: IconSource.ITEM,
+        category: 'Skilling',
+        variants: [
+          {
+            label: 'Invalid step order variant',
+            icon_id: 4152,
+            iconSource: IconSource.ITEM,
+            calculationMode: CalculationMode.DYNAMIC,
+            dynamicAction: { name: 'Action', rollIntervalTicks: 4 },
+            cycleSteps: [
+              {
+                name: 'Wait',
+                stepOrderPosition: 0,
+                durationTicks: 4,
+                clicksMade: 0,
+                isAfk: false,
+              },
+            ],
+          },
+        ],
+      })
+      .expect(400);
+
+    const body = response.body as { message?: unknown };
+    expect(String(body.message)).toContain('stepOrderPosition must not be less than 1');
   });
 
   it('validates and returns game icons using iconSource', async () => {
